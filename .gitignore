@@ -1,0 +1,9 @@
+# Simulation output
+*.vtu
+*.pvtu
+*.pvd
+*.vtk
+*.dat
+
+# macOS
+.DS_Store
