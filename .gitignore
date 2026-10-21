@@ -5,5 +5,14 @@
 *.vtk
 *.dat
 
+# Build files
+amrvac
+!amrvac/
+amrvac.h
+makefile
+*.f
+*.mod
+*.log
+
 # macOS
 .DS_Store
