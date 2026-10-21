@@ -1,0 +1,27 @@
+!==============================================================================
+! cloud_wind_2D : BUBBLE DRAG case (chi = 0.1, Mach 0.8)
+!
+! This file only overrides values in amrvac.par. Use both files:
+!        mpirun -np 4 ./amrvac -i amrvac.par bubble_drag.par
+!
+! Expected (Ghosh et al. 2024, Sect. 4.2.2): the bubble reaches the wind
+! speed within a few t_drag ~ 0.45 R / v_wind ~ 0.56, splits up, but does
+! not mix away. Compare with the cloud crushing run (amrvac.par alone).
+!==============================================================================
+
+ &filelist
+   base_filename = 'bd_chi0p1_M0p8_'
+ /
+
+ &stoplist
+   time_max      = 36.0d0          ! bubble moves ~ v_wind * t ~ 10 R
+ /
+
+ &savelist
+   dtsave_dat    = 0.75d0
+ /
+
+ &usr_list
+   chi             = 0.1d0
+   mach_wind       = 0.8d0
+ /
