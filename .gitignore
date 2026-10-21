@@ -5,6 +5,10 @@
 *.vtk
 *.dat
 
+# Animation output
+*.avi
+*.png
+
 # Build files
 amrvac
 !amrvac/
