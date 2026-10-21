@@ -1,0 +1,92 @@
+! $AMRVAC_DIR/setup.pl -d=2 -v=2
+&filelist
+  base_filename = 'ram_pre_isobaric'
+  autoconvert = T
+  convert_type = 'vtuBmpi'
+  saveprim = T
+  nwauxio = 1
+/
+
+&savelist
+  itsave(1,1) = 0
+  itsave(1,2) = 0
+  itsave(1,5) = 0
+  dtsave_log = 4.d0
+  dtsave_dat = 4.d0
+  dtsave_custom = 4.d0
+/
+
+&stoplist
+  time_max = 2.d2
+/
+
+&methodlist
+  time_stepper = 'threestep'
+  time_integrator = 'ssprk3'
+  flux_scheme = 20*'hllc'
+  limiter = 20*'woodward'
+  dimsplit = F
+/
+
+! One y face supplies wind; the opposite y face and both x faces flow out.
+! Initially lower y is the inlet; it switches if the relative wind reverses.
+&boundlist
+  typeboundary_min1 = 4*'cont'
+  typeboundary_max1 = 4*'cont'
+  typeboundary_min2 = 4*'special'
+  typeboundary_max2 = 4*'special'
+/
+
+&meshlist
+  refine_max_level = 3
+  block_nx1 = 16
+  block_nx2 = 16
+  domain_nx1 = 256
+  domain_nx2 = 256
+  xprobmin1 = -1.d2
+  xprobmax1 = 1.d2
+  xprobmin2 = -1.d2
+  xprobmax2 = 1.d2
+  iprob = 1
+/
+
+&paramlist
+  slowsteps = 10
+  courantpar = 0.3d0
+  typecourant = 'maxsum'
+/
+
+&hd_list
+  hd_energy = T
+  hd_n_tracer = 1
+  hd_gravity = F
+  hd_radiative_cooling = F
+  hd_thermal_conduction = F
+  hd_viscosity = F
+  SI_unit = F
+/
+
+&eos_list
+  eos_type = 'FI'
+  gamma = 1.6666666666666667d0
+  He_abundance = 0.1d0
+  ionE = F
+/
+
+&tracking_list
+  track_bubble = T
+  check_boost = F
+/
+
+! Densities are in code units: rho=1 means n_H=1e-4 cm^-3 here.
+! Temperatures are in K; v_bg is the signed lab-frame y velocity.
+! One velocity unit is 100 km/s. Positive v_bg initially enters at lower y.
+&bubble_list
+  ! Fixed-composition FI: require rho_CGM*T_CGM = rho_ICM*T_ICM.
+  rho_CGM = 1.d0
+  rho_ICM = 1.d1
+  T_CGM = 2.d6
+  T_ICM = 2.d5
+  v_bg = 0.5378634042250847d0
+  !The velocity is now 0.8 Mach in the ICM...
+/
