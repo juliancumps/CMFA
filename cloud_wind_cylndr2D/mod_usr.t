@@ -29,7 +29,7 @@ module mod_usr
   logical :: track_frame = .true.
   double precision :: frame_vy = 0.0d0
   double precision :: frame_y = 0.0d0
-  integer :: inlet_switches = 0cl
+  integer :: inlet_switches = 0
 
 contains
 
