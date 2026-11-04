@@ -88,8 +88,7 @@ contains
        print *, ' wind speed (code units) = ', v_w
        print *, ' gamma = ', eos%gamma
        print *, ' frame tracking = ', track_frame
-       print *, ' t_cc = sqrt(chi_eff) R / v_wind = ', &
-                dsqrt(max(chi, 1.0d0/chi)) * r_cl / v_w
+       print *, ' t_cc = sqrt(chi_eff) R / v_wind = ', & dsqrt(max(chi, 1.0d0/chi)) * r_cl / v_w
        if (chi >= 1.0d0) then
           print *, ' regime: CLOUD CRUSHING (chi > 1)'
           print *, ' t_drag ~ chi R / v_wind = ', chi * r_cl / v_w

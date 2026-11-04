@@ -38,8 +38,8 @@
  /
 
  &methodlist
-   time_stepper = 'twostep'            !2-stage time stepper...
-   time_integrator = 'ssprk2'          !... SSP Runge-Kutta 2 (RK2, same as the paper)
+   time_stepper = 'threestep'            !3-stage time stepper...
+   time_integrator = 'ssprk3'          !... SSP Runge-Kutta 3 (RK2 is what the paper uses)
    flux_scheme = 20*'hllc'             !HLLC approximate Riemann solver (same as the paper)
    limiter = 20*'vanleer'              !slope limiter (TVD) (the paper does not state which limiter it uses)
  /
@@ -54,12 +54,12 @@
 
  &meshlist
    refine_criterion = 3           !Lohner error estimator
-   refine_max_level = 2           !2 levels: 8, 16 cells per R (as in the paper) !!!Testing 3!!! (3 is 32 cells per R)
+   refine_max_level = 3           !1:8, 2:16 3:32 cells per R (paper uses 2)
    w_refine_weight(1) = 0.5d0     !refine on density...
    w_refine_weight(5) = 0.5d0     !... and on the tracer
    block_nx1 = 16                   !16 x 16 cells per block
    block_nx2 = 16
-   domain_nx1 = 32               !level 1: 32 x 80 cells (8 per R), 2 x 5 blocks
+   domain_nx1 = 32               level 1: 32 x 80 cells (8 per R), 2 x 5 blocks !this needs to be updated
    domain_nx2 = 80
    xprobmin1 = 0d0             !r from 0 (axis)...  
    xprobmax1 = 4.0d0           !... to 4 R (paper box is 8 R wide)
