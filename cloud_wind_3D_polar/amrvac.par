@@ -46,15 +46,15 @@
 
  &meshlist
    refine_criterion   = 3           ! Lohner error estimator
-   refine_max_level   = 2           ! 3 levels: 8, 16, 32 cells per R
+   refine_max_level   = 3           ! 3 levels: 8, 16, 32 cells per R
    w_refine_weight(1) = 0.5d0       ! refine on density ...
    w_refine_weight(5) = 0.5d0       ! ... and on the tracer
-   block_nx1          = 4
-   block_nx2          = 4
-   block_nx3	      = 4
-   domain_nx1         = 8         ! level 1: 80 x 320 cells
-   domain_nx2         = 8
-   domain_nx3	      = 8
+   block_nx1          = 8
+   block_nx2          = 8
+   block_nx3	      = 8
+   domain_nx1         = 16        ! level 1: 80 x 320 cells
+   domain_nx2         = 16
+   domain_nx3	      = 16
    xprobmin1          = 0d0      ! box: 10 R wide ...
    xprobmax1          = 2.0d0
    xprobmin2          = -2.0d0      ! ... and 40 R long (wind along +y)
