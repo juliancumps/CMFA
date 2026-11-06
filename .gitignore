@@ -4,6 +4,8 @@
 *.pvd
 *.vtk
 *.dat
+*.csv
+
 
 # Animation output
 *.avi
