@@ -20,5 +20,8 @@ makefile
 *.mod
 *.log
 
+runs/
+figures/
+
 # macOS
 .DS_Store
