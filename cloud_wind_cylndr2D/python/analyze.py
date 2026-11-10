@@ -144,11 +144,16 @@ def runs_of(suite, mode):
     d = RUNS / suite
     if not d.exists():
         return []
+    sm = summary()
+    failed = set()
+    if not sm.empty:
+        s = sm[sm["suite"] == suite]
+        failed = set(s.loc[~s["status"].astype(str).str.startswith("ok"), "name"])
     out = [Run(p, mode) for p in sorted(d.iterdir()) if p.is_dir()]
-    bad = [r.name for r in out if not r.files]
-    if bad:
-        print(f"  {suite}: no .dat files in {', '.join(bad)} (run failed or did not start)")
-    return [r for r in out if r.files]
+    skip = [r.name for r in out if r.name in failed or not r.files]
+    if skip:
+        print(f"  {suite}: skipped (run failed or has no .dat files): {', '.join(skip)}")
+    return [r for r in out if r.files and r.name not in failed]
 
 
 def order_runs(runs, ref):
@@ -157,12 +162,16 @@ def order_runs(runs, ref):
 
 # --------------------------------------------------------------------------- metrics
 def bubble_metrics(s):
-    mb = s.rho * s.f * s.dV
+    # Weight = conserved tracer x cell volume, the same weight as cloud_moments in mod_usr.
+    # The tracer in the .dat file is the conserved (advected) quantity, so its integral stays
+    # constant except for outflow. rho * tracer is NOT conserved for this tracer.
+    trc = s.trc if s.trc is not None else np.zeros_like(s.rho)
+    mb = np.clip(trc, 0.0, None) * s.dV
     M = mb.sum()
     if M <= 0:
-        return dict(t=s.t, M_bubble=0, f_mix=np.nan, f_core=np.nan, z_c=np.nan, vz_c=np.nan)
+        return dict(t=s.t, tracer_total=0, f_mix=np.nan, f_core=np.nan, z_c=np.nan, vz_c=np.nan)
     return dict(
-        t=s.t, M_bubble=M,
+        t=s.t, tracer_total=M,
         f_mix=mb[(s.f > 0.1) & (s.f < 0.9)].sum() / M,     # partly mixed bubble gas
         f_core=mb[s.f >= 0.9].sum() / M,                   # unmixed bubble gas
         z_c=(mb * s.X2).sum() / M,                          # grid frame
@@ -253,8 +262,10 @@ def plot_mixing(curves, suite):
         ls = LINESTYLES[k % len(LINESTYLES)]
         a1.plot(df["t"], df["f_mix"], ls=ls, marker=".", label=name)
         a2.plot(df["t"], df["f_core"], ls=ls, marker=".", label=name)
-    a1.set(xlabel="t  (R / c_s)", ylabel="mass fraction", title="Mixed bubble gas  (0.1 < tracer < 0.9)")
-    a2.set(xlabel="t  (R / c_s)", ylabel="mass fraction", title="Unmixed bubble gas  (tracer > 0.9)")
+    a1.set(xlabel="t  (R / c_s)", ylabel="fraction of bubble material",
+           title="Mixed bubble material  (0.1 < tracer < 0.9)")
+    a2.set(xlabel="t  (R / c_s)", ylabel="fraction of bubble material",
+           title="Unmixed bubble material  (tracer > 0.9)")
     a2.legend()
     fig.savefig(FIG / f"{suite}_mixing.png")
     plt.close(fig)

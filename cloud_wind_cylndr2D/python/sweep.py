@@ -177,7 +177,8 @@ def build_variants(a, suites):
         add("fluxes", "onestep_tvd", scheme("onestep", "Forward_Euler", "tvd", "vanleer"), fixed)
 
     if "steppers" in suites:          # RK2 / RK3 / RK4 / RK5 comparison
-        for st, ti in [("twostep", "Predictor_Corrector"), ("twostep", "ssprk2"),
+        for st, ti in [("onestep", "Forward_Euler"),
+                       ("twostep", "Predictor_Corrector"), ("twostep", "ssprk2"),
                        ("threestep", "ssprk3"), ("fourstep", "ssprk4"),
                        ("fourstep", "rk4"), ("fivestep", "ssprk5")]:
             add("steppers", f"{st}_{ti}", scheme(st, ti, "hllc", "vanleer"), fixed)
