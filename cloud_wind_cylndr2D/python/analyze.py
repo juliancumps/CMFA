@@ -21,6 +21,7 @@ Output in figures/:
   scaling.png                 speed-up and efficiency vs number of CPUs              (item 9)
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +30,7 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
 import yt
 
 yt.set_log_level(40)
@@ -156,8 +158,21 @@ def runs_of(suite, mode):
     return [r for r in out if r.files and r.name not in failed]
 
 
-def order_runs(runs, ref):
-    return sorted(runs, key=lambda r: (r.name != ref, r.name))
+def natural_key(name):
+    """'nx32' < 'nx64' < 'nx128' (numbers compared as numbers, not as text)."""
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", name)]
+
+
+def order_runs(runs, ref, ref_first=True):
+    return sorted(runs, key=lambda r: ((r.name != ref) if ref_first else 0, natural_key(r.name)))
+
+
+def plain_log_ticks(axis, values):
+    """Ticks only at 'values' on a log axis, written as plain numbers (8, 16, 32), no minor labels."""
+    vals = sorted({float(v) for v in values if np.isfinite(v) and v > 0})
+    axis.set_major_locator(FixedLocator(vals))
+    axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    axis.set_minor_formatter(NullFormatter())
 
 
 # --------------------------------------------------------------------------- metrics
@@ -286,13 +301,21 @@ def plot_l1(table, suite, ref):
     t = table[table["run"] != ref]
     if t.empty:
         return
-    fig, ax = plt.subplots(figsize=(1.4 * len(t) + 3, 4))
+    fig, axes = plt.subplots(1, 2, figsize=(2.2 * len(t) + 4, 4.2), layout="constrained")
     x = np.arange(len(t))
-    ax.bar(x - 0.2, t["L1_rho_vs_ref"], 0.4, label="density")
-    ax.bar(x + 0.2, t["L1_tracer_vs_ref"], 0.4, label="tracer")
-    ax.set_xticks(x, t["run"], rotation=30, ha="right")
-    ax.set(ylabel="relative L1 difference", title=f"Difference against {ref}")
-    ax.legend()
+    for ax, col, lab, c in [(axes[0], "L1_rho_vs_ref", "density", "tab:blue"),
+                            (axes[1], "L1_tracer_vs_ref", "tracer", "tab:orange")]:
+        vals = pd.to_numeric(t[col], errors="coerce")
+        pos = vals[vals > 0]
+        ax.bar(x, vals, 0.6, color=c)
+        ax.set_xticks(x, t["run"], rotation=30, ha="right")
+        if len(pos) > 1 and pos.max() / pos.min() > 50:
+            ax.set_yscale("log")        # values span several decades: log scale shows all bars
+            lab += "  (log scale)"
+        else:
+            ax.ticklabel_format(axis="y", style="sci", scilimits=(-2, 2))
+        ax.set(ylabel="relative L1 difference", title=lab)
+    fig.suptitle(f"Difference against {ref}  (t = {t['t'].iloc[0]:.2f})")
     fig.savefig(FIG / f"{suite}_L1_vs_ref.png")
     plt.close(fig)
 
@@ -308,10 +331,14 @@ def analyze_compare(suite, a):
     if not runs:
         print(f"  {suite}: nothing to analyze")
         return
-    ref = REFERENCE.get(suite, runs[0].name)
-    if ref not in [r.name for r in runs]:
-        ref = runs[0].name
-    runs = order_runs(runs, ref)
+    runs = order_runs(runs, None, ref_first=False)
+    if suite == "resolution":
+        ref, ref_first = runs[-1].name, False      # finest grid is the reference
+    else:
+        ref, ref_first = REFERENCE.get(suite, runs[0].name), True
+        if ref not in [r.name for r in runs]:
+            ref = runs[0].name
+    runs = order_runs(runs, ref, ref_first)
     check_times(runs)
     R = {r.name: r for r in runs}
 
@@ -355,7 +382,7 @@ def analyze_resolution(a):
     t["L1_tracer_vs_finest"] = [l1_diff(runs[n].last, finest.last, "f") for n in t["run"]]
     t = t.sort_values("cells_per_R")
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    fig, ax = plt.subplots(figsize=(6.5, 4.5), layout="constrained")
     ax.loglog(t["cells_per_R"], t["L1_rho_vs_finest"], "o-", label="density")
     ax.loglog(t["cells_per_R"], t["L1_tracer_vs_finest"], "s--", label="tracer")
     x0, y0 = t["cells_per_R"].iloc[0], t["L1_rho_vs_finest"].iloc[0]
@@ -364,6 +391,7 @@ def analyze_resolution(a):
     ax.loglog(xs, y0 * (xs / x0) ** -2, "k-.", lw=1, label="slope -2")
     ax.set(xlabel="cells per R", ylabel="relative L1 difference",
            title=f"Convergence against finest run ({finest.last.cells_per_R:.0f} cells/R)")
+    plain_log_ticks(ax.xaxis, t["cells_per_R"])
     ax.legend()
     fig.savefig(FIG / "resolution_convergence.png")
     plt.close(fig)
@@ -371,7 +399,7 @@ def analyze_resolution(a):
 
     if "wall_s" in table:
         tt = table.sort_values("cells_per_R")
-        fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4))
+        fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2), layout="constrained")
         ncell = tt["cells_per_R"] ** 2 * 40     # domain is 4 R x 10 R
         a1.loglog(ncell, tt["wall_s"], "o-", label="wall time")
         a1.loglog(ncell, tt["wall_s"].iloc[0] * (ncell / ncell.iloc[0]) ** 1.5, "k:", lw=1,
@@ -382,6 +410,11 @@ def analyze_resolution(a):
         a2.loglog(tt["cells_per_R"], tt["steps"].iloc[0] * tt["cells_per_R"] / tt["cells_per_R"].iloc[0],
                   "k:", lw=1, label="~ 1/dx  (CFL)")
         a2.set(xlabel="cells per R", ylabel="number of time steps", title="Time steps")
+        plain_log_ticks(a1.xaxis, ncell)
+        plain_log_ticks(a1.yaxis, tt["wall_s"])
+        plain_log_ticks(a2.xaxis, tt["cells_per_R"])
+        plain_log_ticks(a2.yaxis, tt["steps"])
+        a1.tick_params(axis="x", labelrotation=30)
         a2.legend()
         fig.savefig(FIG / "resolution_cost.png")
         plt.close(fig)
@@ -449,7 +482,7 @@ def analyze_scaling(a):
         return
     s["kind"] = s["name"].str.extract(r"^(.*)_np\d+$")[0]
     s["T"] = pd.to_numeric(s["loop_s"], errors="coerce").fillna(pd.to_numeric(s["wall_s"]))
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4))
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2), layout="constrained")
     for k, (kind, g) in enumerate(s.groupby("kind")):
         g = g.sort_values("np")
         p0, T0 = g["np"].iloc[0], g["T"].iloc[0]
@@ -459,10 +492,11 @@ def analyze_scaling(a):
     n = np.array(sorted(s["np"].unique()))
     a1.plot(n, n, "k:", lw=1, label="ideal")
     a1.set(xlabel="CPUs", ylabel="speed-up", title="Strong scaling, 100 steps", xscale="log", yscale="log")
-    a1.set_xticks(n, [str(i) for i in n])
+    plain_log_ticks(a1.xaxis, n)
+    plain_log_ticks(a1.yaxis, n)
     a2.axhline(1, color="k", ls=":", lw=1)
     a2.set(xlabel="CPUs", ylabel="parallel efficiency", title="Efficiency", xscale="log", ylim=(0, 1.1))
-    a2.set_xticks(n, [str(i) for i in n])
+    plain_log_ticks(a2.xaxis, n)
     a1.legend()
     fig.savefig(FIG / "scaling.png")
     plt.close(fig)
