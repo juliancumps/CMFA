@@ -147,7 +147,7 @@ contains
        w(ixO^S, rho_)   = rho_w
        w(ixO^S, mom(1)) = 0.0d0
        w(ixO^S, mom(3)) = 0.0d0
-       w(ixO^S, mom(2)) = v_w
+       w(ixO^S, mom(2)) = v_w - frame_vz
        w(ixO^S, p_)     = p_w
        if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.0d0
        call eos%to_conserved(ixI^L, ixO^L, w, x)

@@ -46,9 +46,9 @@
    ! 4 values = rho, m1, m2, e (the tracer needs no boundary type)
    typeboundary_min1 = 5*'cont'     ! left  x : zero gradient (open)
    typeboundary_max1 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min2 = 5*'cont'     ! left  x : zero gradient (open)
+   typeboundary_min2 = 5*'special'     ! left  x : zero gradient (open)
    typeboundary_max2 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min3 = 5*'special'  ! lower y : fixed wind inflow (mod_usr.t)
+   typeboundary_min3 = 5*'cont'  ! lower y : fixed wind inflow (mod_usr.t)
    typeboundary_max3 = 5*'cont'     ! upper y : zero gradient (outflow)
  /
 
