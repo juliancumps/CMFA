@@ -129,7 +129,7 @@ contains
     w(ixI^S, p_) = p_w
     
     !Tracer: 1 in blob material, 0 in wind material
-    if (hd_n_tracer > 0) w(ixI^S, tracer(1)) = blob(ixI^S)
+    if (hd_n_tracer > 0) w(ixI^S, tracer(1)) = w(ixI^S, rho_) * blob(ixI^S)
 
     call eos%to_conserved(ixI^L, ixI^L, w, x)
   end subroutine initonegrid_usr
@@ -142,18 +142,32 @@ contains
     double precision, intent(in)    :: qdt, qt, x(ixI^S, 1:ndim)
     double precision, intent(inout) :: w(ixI^S, 1:nw)
 
-    select case (3)
-    case (3)
-       w(ixO^S, rho_)   = rho_w
-       w(ixO^S, mom(1)) = 0.0d0
-       w(ixO^S, mom(3)) = 0.0d0
-       w(ixO^S, mom(2)) = v_w
-       w(ixO^S, p_)     = p_w
-       if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.0d0
+    integer :: iz, iz_inside
+    double precision :: v_rel
+    logical :: is_inlet
+
+    if (iB /= 3 .and. iB /= 4) &
+       call mpistop('Only the axial faces should use special boundaries')
+
+    v_rel = v_w - frame_vz
+    is_inlet = (iB == 3 .and. v_rel >= 0.d0) .or. &
+               (iB == 4 .and. v_rel < 0.d0)
+
+    if (is_inlet) then
+       w(ixO^S, rho_) = rho_w
+       w(ixO^S, mom(1)) = 0.d0
+       w(ixO^S, mom(2)) = v_rel
+       w(ixO^S, mom(3)) = 0.d0
+       w(ixO^S, p_) = p_w
+       if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.d0
        call eos%to_conserved(ixI^L, ixO^L, w, x)
-    case default
-       call mpistop('specialbound_usr: only the lower z boundary is special')
-    end select
+    else
+       iz_inside = merge(ixOmax2+1, ixOmin2-1, iB == 3)
+       do iz = ixOmin2, ixOmax2
+          w(ixOmin1:ixOmax1, iz, ixOmin3:ixOmax3, :) = &
+               w(ixOmin1:ixOmax1, iz_inside, ixOmin3:ixOmax3, :)
+       end do
+    end if
  end subroutine specialbound_usr
 
   !Extra output variables for ParaView:

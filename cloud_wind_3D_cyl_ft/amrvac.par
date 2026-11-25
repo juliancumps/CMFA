@@ -17,7 +17,7 @@
 !Frame tracking (track_frame = .true.) keeps the bubble near z = 0 on the grid. Lab-frame values: v2_lab, y_lab (.vtu) and also written in the history.csv file.
 
  &filelist
-   base_filename = 'output/test'   !
+   base_filename = 'output/test_tracer_fix'   !
    autoconvert = .true.                       !write .vtu files for ParaView
    convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values
    saveprim = .true.                          !Write rho, v1 (= v_r), v2 (= v_z), p (not momentum or energy)
@@ -32,7 +32,7 @@
  /
 
  &stoplist
-   time_max = 90d0        !was 90.0d0       !Around 23 t_cc...the bubble moves about 70 R in the lab frame, but stays near y = 0 on the grid
+   time_max = 8.0d0        !was 90.0d0       !Around 23 t_cc...the bubble moves about 70 R in the lab frame, but stays near y = 0 on the grid
  /
 
  &methodlist
@@ -43,18 +43,17 @@
  /
 
 &boundlist
-   ! 4 values = rho, m1, m2, e (the tracer needs no boundary type)
-   typeboundary_min1 = 5*'cont'     ! left  x : zero gradient (open)
-   typeboundary_max1 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min2 = 5*'cont'     ! left  x : zero gradient (open)
-   typeboundary_max2 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min3 = 5*'special'  ! lower y : fixed wind inflow (mod_usr.t)
-   typeboundary_max3 = 5*'cont'     ! upper y : zero gradient (outflow)
+   typeboundary_min1 = 5*'pole'     ! r = 0: cylindrical axis
+   typeboundary_max1 = 5*'cont'     ! outer r: zero gradient
+   typeboundary_min2 = 5*'special'     ! lower z
+   typeboundary_max2 = 5*'special'     ! upper z
+   typeboundary_min3 = 5*'periodic'  ! lower phi
+   typeboundary_max3 = 5*'periodic'     ! upper phi
  /
 
  &meshlist
    refine_criterion   = 3           ! Lohner error estimator
-   refine_max_level   = 3           ! 3 levels: 8, 16, 32 cells per R
+   refine_max_level   = 1           ! 3 levels: 8, 16, 32 cells per R
    w_refine_weight(1) = 0.5d0       ! refine on density ...
    w_refine_weight(5) = 0.5d0       ! ... and on the tracer
    block_nx1          = 16
@@ -64,7 +63,7 @@
    domain_nx2         = 32
    domain_nx3	      = 32
    xprobmin1          = 0d0      ! box: 10 R wide ...
-   xprobmax1          = 2.0d0
+   xprobmax1          = 4.0d0
    xprobmin2          = -2.0d0      ! ... and 40 R long (wind along +y)
    xprobmax2          = 2.0d0
    xprobmin3          = 0d0     
