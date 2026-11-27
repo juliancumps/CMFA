@@ -19,7 +19,7 @@
    nwauxio = 5                                !Extra variables: T, rhotr, logrho, v2_lab (lab-frame v_z), y_lab (lab-frame z)
  /
 
- &savelistx
+ &savelist
    itsave(1,1) = 0                            !log file at step 0
    itsave(1,2) = 0                            !data file at step 0
    dtsave_log = 0.1d0                         !log every 0.1 time units
