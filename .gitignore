@@ -10,6 +10,7 @@
 # Animation output
 *.avi
 *.png
+*.mp4
 
 # Build files
 amrvac
