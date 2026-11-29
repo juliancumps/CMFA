@@ -1,17 +1,4 @@
-!Geometry: 2D axisymmetric (cylindrical_2D). x1 = r, x2 = z (wind direction)
-
-!The bubble is a sphere on the axis. To wiex properly in ParaView, reflect over axis, set Plane = X Min and apply to mirror how its done in Fig. 10 of the Ghosh paper.
-
-!Run command: mpirun -np 4 ./amrvac -i amrvac.par
-
-!Units: length = blob radius R, density = wind density, velocity = wind   sound speed. Time unit = R / c_s.
-
-!Time scales for chi = 0.1, Mach 0.8 (v_wind = 0.8): t_cc = sqrt(1/chi) R / v_wind ~ 3.95  |||  t_drag ~ 0.45 R / v_wind ~ 0.56
-
-!Mimicing initial conditions giv en in (Ghosh et al. 2024, Sect. 4.2.2) 
-!Simulation should show the bubble splitting up, but not mixing away
-
-!Frame tracking (track_frame = .true.) keeps the bubble near z = 0 on the grid. Lab-frame values: v2_lab, y_lab (.vtu) and also written in the history.csv file.
+!Geometry: 2D axisymmetric (cylindrical_2D)
 
  &filelist
    base_filename = 'output/bd_chi0p1_M0p8_'   !BubbleDrag_chi0.1_Mach0.8
@@ -31,7 +18,7 @@
  /
 
  &stoplist
-   time_max = 79.06d0        !was 90.0d0       !Around 23 t_cc...the bubble moves about 70 R in the lab frame, but stays near y = 0 on the grid
+   time_max = 79.06d0               !Around 20 t_cc
  /
 
  &methodlist
@@ -51,7 +38,7 @@
 
  &meshlist
    refine_criterion = 3           !Lohner error estimator
-   refine_max_level = 2           !1:8, 2:16 3:32 cells per R (paper uses 2)
+   refine_max_level = 3           !1:8, 2:16 3:32 cells per R (paper uses 2)
    w_refine_weight(1) = 0.5d0     !refine on density...
    w_refine_weight(5) = 0.5d0     !... and on the tracer
    block_nx1 = 16                   !16 x 16 cells per block

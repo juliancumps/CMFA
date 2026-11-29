@@ -3,22 +3,42 @@
 analyze.py  -  read the sweep output (runs/) with yt and make figures and tables.
 
 Run from the setup folder, after sweep.py:
-  python3 pipeline/analyze.py --suite test
-  python3 pipeline/analyze.py --suite limiters fluxes steppers
-  python3 pipeline/analyze.py --suite all
+  python python/analyze.py --suite test
+  python python/analyze.py --suite limiters fluxes steppers
+  python python/analyze.py --suite all
 
 Output in figures/:
   <suite>_rho_final.png       log10(rho) at the last snapshot, one panel per run (mirrored about the axis)
   <suite>_tracer_final.png    bubble tracer fraction at the last snapshot
-  <suite>_history.png         bubble position and velocity (lab frame) vs time, from out_history.csv
+  <suite>_history.png         bubble position, velocity and velocity relative to the wind (lab frame)
+                              vs time, from out_history.csv
   <suite>_mixing.png          mixed bubble mass fraction (0.1 < tracer < 0.9) and core fraction vs time
   <suite>_axis_cut.png        rho along the axis (r = 0) at the last snapshot
-  <suite>_L1_vs_ref.png       L1 difference of rho and tracer against the reference run
+  <suite>_L1_vs_ref.png       L1 difference of rho and tracer against the reference run of the suite
+  <suite>_L1_vs_truth.png     L1 difference against the finest fixed-grid run (best estimate of the
+                              true solution), so this is an error estimate (not for 'resolution')
   <suite>_metrics.csv         all numbers of the plots
-  resolution_convergence.png  L1 difference against the finest run vs cells per R    (item 5)
-  resolution_cost.png         wall time and number of steps vs resolution            (item 5)
-  amr_vs_fixed.png            finest fixed grid vs AMR run, with the AMR level map    (item 8)
-  scaling.png                 speed-up and efficiency vs number of CPUs              (item 9)
+  resolution_convergence.png  (left) L1 difference against the finest run, (right) L1 difference
+                              between successive resolutions, with the observed order p   (item 5)
+  resolution_selfconvergence.csv  numbers of the right panel
+  resolution_cost.png         wall time and number of steps vs resolution, with fitted slope (item 5)
+  amr_vs_fixed.png            finest fixed grid vs AMR run with the same finest resolution,
+                              AMR level map, wall time and number of cells                (item 8)
+  amr_vs_fixed.csv            numbers of amr_vs_fixed.png
+  amr_cells.png               number of cells of the AMR run vs time, against the fixed grid (item 8)
+  amr_vs_fixed_mixing.png     mixed / unmixed bubble material vs time, finest fixed grid against the
+                              AMR run with the same finest resolution (+ amr_vs_fixed_mixing.csv) (item 8)
+  scaling.png                 speed-up and efficiency vs number of CPUs                   (item 9)
+
+Changes in this version (Nov 2026):
+  - L1 against the finest fixed-grid run ('truth') for every suite (accuracy, not only difference).
+  - Self-convergence (successive resolutions) and observed order of accuracy.
+  - Measured slope of the cost curve.
+  - Unclipped tracer total and tracer minimum (the clipped total grows when a limiter undershoots).
+  - AMR run chosen with the same finest resolution as the finest fixed run; level colorbar label;
+    number of AMR cells; amr_vs_fixed.csv; amr_cells.png.
+  - Relative bubble-wind velocity panel (compare Fig. 10, bottom row, of Ghosh et al. 2024).
+  - Panel titles split over 2 lines (long names did not fit).
 """
 import argparse
 import re
@@ -79,8 +99,16 @@ class Snap:
         self.edges = (le, ri)
         n1, n2 = self.rho.shape
         self.d1, self.d2 = (ri[0] - le[0]) / n1, (ri[1] - le[1]) / n2
-        # AMR level map (AMRVAC counts levels from 1): paint each block on the finest grid
+        # AMR level map (AMRVAC counts levels from 1): paint each block on the finest grid.
+        # The .dat file holds only the leaf blocks, so the sum of their cells is the true
+        # number of cells that the code updates.
         self.level = np.ones((n1, n2))
+        self.n_cells = n1 * n2
+        try:
+            self.n_cells = int(sum(int(np.prod(np.asarray(g.ActiveDimensions)[:2]))
+                                   for g in ds.index.grids))
+        except Exception:
+            pass
         try:
             for g in ds.index.grids:
                 i0 = np.rint((np.asarray(g.LeftEdge.d)[:2] - le) / [self.d1, self.d2]).astype(int)
@@ -94,7 +122,9 @@ class Snap:
         X1, self.X2 = np.meshgrid(self.x1, self.x2, indexing="ij")
         # true cell volume: 2 pi r dr dz in cylindrical_2D, dx dy in Cartesian
         self.dV = (2 * np.pi * X1 if self.cyl else 1.0) * self.d1 * self.d2
-        self.f = None  # bubble fraction, set by Run
+        self.f = None      # bubble fraction (clipped to [0, 1]), set by Run
+        self.f_min = np.nan  # unclipped minimum / maximum of the bubble fraction, set by Run
+        self.f_max = np.nan
 
     @property
     def cells_per_R(self):
@@ -117,8 +147,18 @@ class Run:
         if self.mode == "auto":
             self.mode = detect_tracer_mode(Snap(self.files[0]))
         f = s.trc / s.rho if self.mode == "conserved" else s.trc
+        s.f_min, s.f_max = float(np.nanmin(f)), float(np.nanmax(f))
         s.f = np.clip(f, 0.0, 1.0)
         return s
+
+    def mach_wind(self, default=0.8):
+        """mach_wind from the amrvac.par of this run (wind speed in units of c_s)."""
+        p = self.path / "amrvac.par"
+        if p.exists():
+            m = re.search(r"^\s*mach_wind\s*=\s*([0-9.+\-eEdD]+)", p.read_text(errors="ignore"), re.M)
+            if m:
+                return float(m.group(1).replace("d", "e").replace("D", "e"))
+        return default
 
     @property
     def last(self):
@@ -158,6 +198,17 @@ def runs_of(suite, mode):
     return [r for r in out if r.files and r.name not in failed]
 
 
+_TRUTH = {}
+
+
+def truth_run(mode):
+    """Finest fixed-grid run of the 'resolution' suite: best estimate of the true solution."""
+    if "run" not in _TRUTH:
+        fixed = runs_of("resolution", mode)
+        _TRUTH["run"] = max(fixed, key=lambda r: r.last.cells_per_R) if fixed else None
+    return _TRUTH["run"]
+
+
 def natural_key(name):
     """'nx32' < 'nx64' < 'nx128' (numbers compared as numbers, not as text)."""
     return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", name)]
@@ -180,17 +231,25 @@ def bubble_metrics(s):
     # Weight = conserved tracer x cell volume, the same weight as cloud_moments in mod_usr.
     # The tracer in the .dat file is the conserved (advected) quantity, so its integral stays
     # constant except for outflow. rho * tracer is NOT conserved for this tracer.
+    # tracer_total is the CLIPPED total (negative values set to 0), the same as the weight in
+    # mod_usr. tracer_total_raw is the unclipped total: it is conserved exactly by the
+    # finite-volume update (except for outflow). If a limiter undershoots below 0 (e.g. cada3),
+    # tracer_total grows but tracer_total_raw does not.
     trc = s.trc if s.trc is not None else np.zeros_like(s.rho)
     mb = np.clip(trc, 0.0, None) * s.dV
     M = mb.sum()
+    extra = dict(tracer_total_raw=(trc * s.dV).sum(), tracer_min=s.f_min, tracer_max=s.f_max,
+                 n_cells=s.n_cells)
     if M <= 0:
-        return dict(t=s.t, tracer_total=0, f_mix=np.nan, f_core=np.nan, z_c=np.nan, vz_c=np.nan)
+        return dict(t=s.t, tracer_total=0, f_mix=np.nan, f_core=np.nan, z_c=np.nan, vz_c=np.nan,
+                    **extra)
     return dict(
         t=s.t, tracer_total=M,
         f_mix=mb[(s.f > 0.1) & (s.f < 0.9)].sum() / M,     # partly mixed bubble gas
         f_core=mb[s.f >= 0.9].sum() / M,                   # unmixed bubble gas
         z_c=(mb * s.X2).sum() / M,                          # grid frame
         vz_c=(mb * s.m2 / s.rho).sum() / M,                 # grid frame
+        **extra,
     )
 
 
@@ -240,7 +299,7 @@ def plot_maps(runs, field, label, cmap, fname, vmin=None, vmax=None, log=False):
         (le, ri) = r.last.edges
         im = ax.imshow(mirror(d), origin="lower", cmap=cmap, vmin=vmin, vmax=vmax,
                        extent=[-ri[0], ri[0], le[1], ri[1]], interpolation="nearest")
-        ax.set_title(r.name, fontsize=10)
+        ax.set_title(r.name.replace("_", "\n", 1), fontsize=10)   # 2 lines: long names fit
         ax.set_xlabel("r / R")
         ax.grid(False)
     axes[0][0].set_ylabel("z / R  (grid frame)")
@@ -251,7 +310,7 @@ def plot_maps(runs, field, label, cmap, fname, vmin=None, vmax=None, log=False):
 
 
 def plot_history(runs, suite):
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4))
+    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(16, 4))
     any_ = False
     for k, r in enumerate(runs):
         h = r.history()
@@ -261,11 +320,17 @@ def plot_history(runs, suite):
         ls = LINESTYLES[k % len(LINESTYLES)]
         a1.plot(h["time"], h["y_lab"], ls=ls, label=r.name)
         a2.plot(h["time"], h["vy_lab"], ls=ls, label=r.name)
+        # bubble velocity relative to the wind (< 0: the bubble is slower than the wind)
+        a3.plot(h["time"], h["vy_lab"] - r.mach_wind(), ls=ls, label=r.name)
     if not any_:
         plt.close(fig)
         return
     a1.set(xlabel="t  (R / c_s)", ylabel="bubble z  (lab frame, R)", title="Bubble position")
     a2.set(xlabel="t  (R / c_s)", ylabel="bubble v_z  (lab frame, c_s)", title="Bubble velocity")
+    a2.axhline(runs[0].mach_wind(), color="k", ls=":", lw=1, label="wind speed")
+    a3.axhline(0.0, color="k", ls=":", lw=1)
+    a3.set(xlabel="t  (R / c_s)", ylabel="v_bubble - v_wind  (c_s)",
+           title="Velocity relative to the wind")
     a2.legend()
     fig.savefig(FIG / f"{suite}_history.png")
     plt.close(fig)
@@ -297,14 +362,15 @@ def plot_axis_cut(runs, suite):
     plt.close(fig)
 
 
-def plot_l1(table, suite, ref):
-    t = table[table["run"] != ref]
-    if t.empty:
+def plot_l1(table, suite, ref, kind="ref", title=None):
+    """Bar plot of L1_rho_vs_<kind> and L1_tracer_vs_<kind>. kind = 'ref' or 'truth'."""
+    t = table[table["run"] != ref] if kind == "ref" else table
+    if t.empty or f"L1_rho_vs_{kind}" not in t:
         return
     fig, axes = plt.subplots(1, 2, figsize=(2.2 * len(t) + 4, 4.2), layout="constrained")
     x = np.arange(len(t))
-    for ax, col, lab, c in [(axes[0], "L1_rho_vs_ref", "density", "tab:blue"),
-                            (axes[1], "L1_tracer_vs_ref", "tracer", "tab:orange")]:
+    for ax, col, lab, c in [(axes[0], f"L1_rho_vs_{kind}", "density", "tab:blue"),
+                            (axes[1], f"L1_tracer_vs_{kind}", "tracer", "tab:orange")]:
         vals = pd.to_numeric(t[col], errors="coerce")
         pos = vals[vals > 0]
         ax.bar(x, vals, 0.6, color=c)
@@ -315,8 +381,8 @@ def plot_l1(table, suite, ref):
         else:
             ax.ticklabel_format(axis="y", style="sci", scilimits=(-2, 2))
         ax.set(ylabel="relative L1 difference", title=lab)
-    fig.suptitle(f"Difference against {ref}  (t = {t['t'].iloc[0]:.2f})")
-    fig.savefig(FIG / f"{suite}_L1_vs_ref.png")
+    fig.suptitle(title or f"Difference against {ref}  (t = {t['t'].iloc[0]:.2f})")
+    fig.savefig(FIG / f"{suite}_L1_vs_{kind}.png")
     plt.close(fig)
 
 
@@ -347,6 +413,11 @@ def analyze_compare(suite, a):
     plot_history(runs, suite)
     plot_axis_cut(runs, suite)
 
+    # 'truth' = finest fixed-grid run. Not used for the resolution suite (there it is the reference).
+    truth = truth_run(a.tracer_mode) if suite != "resolution" else None
+    if truth is not None:
+        check_times(runs + [truth])
+
     curves, rows = {}, []
     sm = summary()
     for r in runs:
@@ -356,7 +427,13 @@ def analyze_compare(suite, a):
         row = dict(run=r.name, **bubble_metrics(r.last))
         row["L1_rho_vs_ref"] = l1_diff(r.last, R[ref].last, "rho")
         row["L1_tracer_vs_ref"] = l1_diff(r.last, R[ref].last, "f")
+        if truth is not None:
+            row["L1_rho_vs_truth"] = l1_diff(r.last, truth.last, "rho")
+            row["L1_tracer_vs_truth"] = l1_diff(r.last, truth.last, "f")
         row["cells_per_R"] = r.last.cells_per_R
+        h = r.history()
+        if h is not None and "inlet_switches" in h:
+            row["inlet_switches"] = int(h["inlet_switches"].iloc[-1])
         if not sm.empty:
             m = sm[(sm["suite"] == suite) & (sm["name"] == r.name)]
             if not m.empty:
@@ -366,43 +443,89 @@ def analyze_compare(suite, a):
     plot_mixing(curves, suite)
     table = pd.DataFrame(rows)
     plot_l1(table, suite, ref)
+    if truth is not None:
+        plot_l1(table, suite, ref, kind="truth",
+                title=f"Error estimate: difference against the finest fixed grid "
+                      f"({truth.name}, {truth.last.cells_per_R:.0f} cells/R)  (t = {table['t'].iloc[0]:.2f})")
     table.to_csv(FIG / f"{suite}_metrics.csv", index=False)
-    print(f"  {suite}: {len(runs)} runs, reference = {ref}")
-    return table
+    print(f"  {suite}: {len(runs)} runs, reference = {ref}"
+          + (f", truth = {truth.name}" if truth is not None else ""))
+    return table, curves
+
+
+def observed_order(err, cells):
+    """p = log(e_k / e_k+1) / log(n_k+1 / n_k) for successive points."""
+    err, cells = np.asarray(err, float), np.asarray(cells, float)
+    return np.log(err[:-1] / err[1:]) / np.log(cells[1:] / cells[:-1])
 
 
 def analyze_resolution(a):
-    table = analyze_compare("resolution", a)
-    if table is None or len(table) < 2:
+    out = analyze_compare("resolution", a)
+    if out is None or len(out[0]) < 2:
         return
+    table = out[0]
     runs = {r.name: r for r in runs_of("resolution", a.tracer_mode)}
-    finest = max(runs.values(), key=lambda r: r.last.cells_per_R)
+    order = sorted(runs.values(), key=lambda r: r.last.cells_per_R)
+    finest = order[-1]
+
+    # (1) against the finest run (as before)
     t = table[table["run"] != finest.name].copy()
     t["L1_rho_vs_finest"] = [l1_diff(runs[n].last, finest.last, "rho") for n in t["run"]]
     t["L1_tracer_vs_finest"] = [l1_diff(runs[n].last, finest.last, "f") for n in t["run"]]
     t = t.sort_values("cells_per_R")
+    t.to_csv(FIG / "resolution_convergence.csv", index=False)
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.5), layout="constrained")
-    ax.loglog(t["cells_per_R"], t["L1_rho_vs_finest"], "o-", label="density")
-    ax.loglog(t["cells_per_R"], t["L1_tracer_vs_finest"], "s--", label="tracer")
-    x0, y0 = t["cells_per_R"].iloc[0], t["L1_rho_vs_finest"].iloc[0]
-    xs = np.array([t["cells_per_R"].min(), t["cells_per_R"].max()])
-    ax.loglog(xs, y0 * (xs / x0) ** -1, "k:", lw=1, label="slope -1")
-    ax.loglog(xs, y0 * (xs / x0) ** -2, "k-.", lw=1, label="slope -2")
-    ax.set(xlabel="cells per R", ylabel="relative L1 difference",
-           title=f"Convergence against finest run ({finest.last.cells_per_R:.0f} cells/R)")
-    plain_log_ticks(ax.xaxis, t["cells_per_R"])
-    ax.legend()
+    # (2) self-convergence: difference between successive resolutions (n against 2n).
+    #     No run is used as 'exact' solution. For a scheme of order p, e(n, 2n) ~ n^-p.
+    sc = []
+    for c, f in zip(order[:-1], order[1:]):
+        sc.append(dict(coarse=c.name, fine=f.name, cells_per_R=c.last.cells_per_R,
+                       L1_rho_successive=l1_diff(c.last, f.last, "rho"),
+                       L1_tracer_successive=l1_diff(c.last, f.last, "f")))
+    sc = pd.DataFrame(sc)
+    for fld in ["rho", "tracer"]:
+        p = observed_order(sc[f"L1_{fld}_successive"], sc["cells_per_R"])
+        sc[f"order_{fld}"] = list(p) + [np.nan]      # order between row k and row k+1
+    sc.to_csv(FIG / "resolution_selfconvergence.csv", index=False)
+
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.6), layout="constrained")
+    for ax, x, yr, yt, ttl in [
+            (a1, t["cells_per_R"], t["L1_rho_vs_finest"], t["L1_tracer_vs_finest"],
+             f"Against the finest run ({finest.last.cells_per_R:.0f} cells/R)"),
+            (a2, sc["cells_per_R"], sc["L1_rho_successive"], sc["L1_tracer_successive"],
+             "Successive resolutions (n against 2n)")]:
+        ax.loglog(x, yr, "o-", label="density")
+        ax.loglog(x, yt, "s--", label="tracer")
+        x0, y0 = x.iloc[0], yr.iloc[0]
+        xs = np.array([x.min(), x.max()])
+        ax.loglog(xs, y0 * (xs / x0) ** -1, "k:", lw=1, label="slope -1")
+        ax.loglog(xs, y0 * (xs / x0) ** -2, "k-.", lw=1, label="slope -2")
+        # observed order between successive points, written at the segment midpoints
+        for y, off, col in [(yr, -14, "tab:blue"), (yt, 7, "tab:orange")]:
+            p = observed_order(y, x)
+            for k, pk in enumerate(p):
+                xm = np.sqrt(x.iloc[k] * x.iloc[k + 1])
+                ym = np.sqrt(y.iloc[k] * y.iloc[k + 1])
+                ax.annotate(f"p={pk:.2f}", (xm, ym), xytext=(0, off), textcoords="offset points",
+                            fontsize=9, ha="center", color=col)
+        ax.set(xlabel="cells per R", ylabel="relative L1 difference", title=ttl)
+        plain_log_ticks(ax.xaxis, x)
+        ax.legend(fontsize=9)
+    fig.suptitle(f"Convergence at t = {finest.last.t:.2f}")
     fig.savefig(FIG / "resolution_convergence.png")
     plt.close(fig)
-    t.to_csv(FIG / "resolution_convergence.csv", index=False)
 
     if "wall_s" in table:
         tt = table.sort_values("cells_per_R")
         fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2), layout="constrained")
         ncell = tt["cells_per_R"] ** 2 * 40     # domain is 4 R x 10 R
-        a1.loglog(ncell, tt["wall_s"], "o-", label="wall time")
-        a1.loglog(ncell, tt["wall_s"].iloc[0] * (ncell / ncell.iloc[0]) ** 1.5, "k:", lw=1,
+        wall = pd.to_numeric(tt["wall_s"], errors="coerce")
+        slope_all = np.polyfit(np.log(ncell), np.log(wall), 1)[0]
+        slope_hi = np.polyfit(np.log(ncell.iloc[-3:]), np.log(wall.iloc[-3:]), 1)[0] \
+            if len(tt) >= 3 else slope_all
+        a1.loglog(ncell, wall, "o-",
+                  label=f"wall time (fit: N^{slope_all:.2f}; 3 finest: N^{slope_hi:.2f})")
+        a1.loglog(ncell, wall.iloc[0] * (ncell / ncell.iloc[0]) ** 1.5, "k:", lw=1,
                   label="~ N^1.5  (cells x steps)")
         a1.set(xlabel="number of cells N", ylabel="wall time  (s)", title="Cost")
         a1.legend()
@@ -426,14 +549,33 @@ def analyze_amr(a):
     if not amr:
         print("  amr: nothing to analyze")
         return
-    analyze_compare("amr", a)
+    out = analyze_compare("amr", a)
+    curves = out[1] if out is not None else {}
     if not fixed:
         print("  amr: no resolution runs, so no fixed-grid comparison")
         return
-    fx = max(fixed, key=lambda r: r.last.cells_per_R)
-    am = amr[0]
+    fixed = sorted(fixed, key=lambda r: r.last.cells_per_R)
+    fx = fixed[-1]
+    # AMR run with the SAME finest resolution as the finest fixed run (item 8).
+    # runs/amr/ can hold older AMR runs (e.g. amr_base32_L4 next to amr_base32_L5).
+    match = [r for r in amr if abs(r.last.cells_per_R - fx.last.cells_per_R) < 1e-6]
+    if match:
+        am = match[0]
+    else:
+        am = max(amr, key=lambda r: r.last.cells_per_R)
+        print(f"  amr: WARNING: no AMR run with {fx.last.cells_per_R:.0f} cells/R; "
+              f"{am.name} ({am.last.cells_per_R:.0f} cells/R) is used")
     check_times([fx, am])
-    fig, axes = plt.subplots(1, 4, figsize=(14, 4.4))
+
+    sm = summary()
+    info = {}
+    for suite, r in [("resolution", fx), ("amr", am)]:
+        m = sm[(sm["suite"] == suite) & (sm["name"] == r.name)] if not sm.empty else sm
+        info[r.name] = dict(wall=float(m.iloc[0]["wall_s"]) if not m.empty else np.nan,
+                            steps=int(m.iloc[0]["steps"]) if not m.empty and pd.notna(m.iloc[0]["steps"]) else np.nan)
+
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4.8), layout="constrained",
+                             gridspec_kw=dict(width_ratios=[1, 1, 1, 0.9]))
     (le, ri) = fx.last.edges
     ext = [-ri[0], ri[0], le[1], ri[1]]
     vmin = min(np.log10(fx.last.rho).min(), np.log10(am.last.rho).min())
@@ -442,33 +584,85 @@ def analyze_amr(a):
         im = ax.imshow(mirror(np.log10(r.last.rho)), origin="lower", extent=ext, cmap="viridis",
                        vmin=vmin, vmax=vmax, interpolation="nearest")
         ax.set_title(ttl, fontsize=10)
-    fig.colorbar(im, ax=axes[:2].tolist(), label="log10(rho)", shrink=0.85)
+    fig.colorbar(im, ax=axes[:2].tolist(), label="log10(rho / rho_wind)", shrink=0.85)
     if am.last.level is not None:
         lv = am.last.level
         nlev = int(lv.max())
         im2 = axes[2].imshow(mirror(lv), origin="lower", extent=ext, interpolation="nearest",
                              cmap=matplotlib.colormaps["cividis"].resampled(nlev),
                              vmin=0.5, vmax=nlev + 0.5)
-        axes[2].set_title("AMR level", fontsize=10)
-        fig.colorbar(im2, ax=axes[2], ticks=range(1, int(lv.max()) + 1), shrink=0.85)
-    sm = summary()
-    walls = []
-    for suite, r in [("resolution", fx), ("amr", am)]:
-        m = sm[(sm["suite"] == suite) & (sm["name"] == r.name)] if not sm.empty else sm
-        walls.append(float(m.iloc[0]["wall_s"]) if not m.empty else np.nan)
-    axes[3].bar(["fixed", "AMR"], walls, color=["tab:blue", "tab:orange"])
-    axes[3].set(title="wall time (s)", ylabel="s")
+        axes[2].set_title("AMR level (final time)", fontsize=10)
+        fig.colorbar(im2, ax=axes[2], ticks=range(1, nlev + 1), shrink=0.85, label="refinement level")
+    walls = [info[fx.name]["wall"], info[am.name]["wall"]]
+    bars = axes[3].bar(["fixed", "AMR"], walls, color=["tab:blue", "tab:orange"])
+    for b, r in zip(bars, [fx, am]):
+        st = info[r.name]["steps"]
+        axes[3].text(b.get_x() + b.get_width() / 2, b.get_height(),
+                     f"{b.get_height():.0f} s\n{st} steps", ha="center", va="bottom", fontsize=9)
+    axes[3].set(title="Wall time", ylabel="wall time (s)")
+    axes[3].set_ylim(0, np.nanmax(walls) * 1.25)
     for ax in axes[1:3]:
         ax.set_yticklabels([])
     for ax in axes[:3]:
         ax.set_xlabel("r / R")
         ax.grid(False)
-    axes[0].set_ylabel("z / R")
+    axes[0].set_ylabel("z / R  (grid frame)")
     l1 = l1_diff(am.last, fx.last, "rho")
-    fig.suptitle(f"t = {fx.last.t:.2f}   |   relative L1(rho), AMR vs fixed = {l1:.3e}", y=1.02)
+    l1t = l1_diff(am.last, fx.last, "f")
+    cell_frac = am.last.n_cells / fx.last.n_cells
+    fig.suptitle(f"t = {fx.last.t:.2f}   |   relative L1, AMR vs fixed: rho {l1:.2e}, tracer {l1t:.2e}"
+                 f"   |   AMR cells at final time = {100 * cell_frac:.0f} % of fixed grid")
     fig.savefig(FIG / "amr_vs_fixed.png")
     plt.close(fig)
-    print(f"  amr: L1(rho) AMR vs fixed = {l1:.3e}")
+
+    # context: difference between the two finest fixed grids (is AMR closer than one level less?)
+    l1_prev = l1_diff(fixed[-2].last, fx.last, "rho") if len(fixed) > 1 else np.nan
+    mf, ma = bubble_metrics(fx.last), bubble_metrics(am.last)
+    pd.DataFrame([dict(
+        fixed=fx.name, amr=am.name, cells_per_R=fx.last.cells_per_R, t=fx.last.t,
+        L1_rho_amr_vs_fixed=l1, L1_tracer_amr_vs_fixed=l1t,
+        L1_rho_next_coarser_fixed_vs_fixed=l1_prev, next_coarser_fixed=fixed[-2].name if len(fixed) > 1 else "",
+        f_mix_fixed=mf["f_mix"], f_mix_amr=ma["f_mix"],
+        wall_fixed_s=info[fx.name]["wall"], wall_amr_s=info[am.name]["wall"],
+        speedup=info[fx.name]["wall"] / info[am.name]["wall"],
+        steps_fixed=info[fx.name]["steps"], steps_amr=info[am.name]["steps"],
+        cells_fixed=fx.last.n_cells, cells_amr_final=am.last.n_cells,
+        cells_amr_mean=float(curves[am.name]["n_cells"].mean()) if am.name in curves else np.nan,
+    )]).to_csv(FIG / "amr_vs_fixed.csv", index=False)
+
+    # number of AMR cells vs time (the grid adapts to the bubble)
+    if am.name in curves:
+        c = curves[am.name]
+        fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+        ax.plot(c["t"], c["n_cells"], "o-", color="tab:orange", label=f"AMR {am.name}")
+        ax.axhline(fx.last.n_cells, color="tab:blue", ls="--", label=f"fixed {fx.name}")
+        ax.set(xlabel="t  (R / c_s)", ylabel="number of cells", yscale="log",
+               title="Number of grid cells (leaf blocks)")
+        ax.legend()
+        fig.savefig(FIG / "amr_cells.png")
+        plt.close(fig)
+    # mixed / unmixed bubble material vs time: finest fixed grid against the AMR run with the
+    # same finest resolution (item 8). The fixed-grid curves are computed here from its snapshots.
+    if am.name in curves:
+        idx = sorted(set(range(0, len(fx.files), a.every)) | {len(fx.files) - 1})
+        cf = pd.DataFrame([bubble_metrics(fx.load(i)) for i in idx])
+        ca = curves[am.name]
+        fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
+        for c, lab, ls, col in [(cf, f"fixed {fx.name}", "-", "tab:blue"),
+                                (ca, f"AMR {am.name}", "--", "tab:orange")]:
+            a1.plot(c["t"], 100 * c["f_mix"], ls=ls, marker=".", color=col, label=lab)
+            a2.plot(c["t"], 100 * c["f_core"], ls=ls, marker=".", color=col, label=lab)
+        a1.set(xlabel="t  (R / c_s)", ylabel="% of bubble material",
+               title="Mixed bubble material  (0.1 < tracer < 0.9)")
+        a2.set(xlabel="t  (R / c_s)", ylabel="% of bubble material",
+               title="Unmixed bubble material  (tracer > 0.9)")
+        a2.legend()
+        fig.suptitle(f"Fixed grid against AMR, both {fx.last.cells_per_R:.0f} cells/R")
+        fig.savefig(FIG / "amr_vs_fixed_mixing.png")
+        plt.close(fig)
+        pd.concat([cf.assign(run=fx.name), ca.assign(run=am.name)]).to_csv(
+            FIG / "amr_vs_fixed_mixing.csv", index=False)
+    print(f"  amr: {am.name} vs {fx.name}: L1(rho) = {l1:.3e}, cells = {100 * cell_frac:.0f} %")
 
 
 def analyze_scaling(a):

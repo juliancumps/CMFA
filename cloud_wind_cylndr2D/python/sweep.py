@@ -2,14 +2,17 @@
 """
 sweep.py  -  make and run MPI-AMRVAC variants of the cloud_wind_2D_frametrack setup.
 
-Put the folder 'pipeline' in the setup folder (the folder with amrvac, amrvac.par, mod_usr.t).
+Put the folder 'python' in the setup folder (the folder with amrvac, amrvac.par, mod_usr.t).
 Run all commands from the setup folder.
 
-  python3 pipeline/sweep.py --suite test                 # 1 short run, to test the pipeline
-  python3 pipeline/sweep.py --suite limiters --dry-run   # only write the .par files, do not run
-  python3 pipeline/sweep.py --suite limiters --np 4      # run the limiter sweep
-  python3 pipeline/sweep.py --suite all --np 4           # run all suites (scaling excluded)
-  python3 pipeline/sweep.py --suite scaling              # timing of 100 steps on 1,2,4,8 CPUs
+  python python/sweep.py --suite test                     # 1 short run, to test the pipeline
+  python python/sweep.py --suite limiters --dry-run       # only write the .par files, do not run
+  python python/sweep.py --suite limiters --np 4          # run the limiter sweep
+  python python/sweep.py --suite all --np 4               # run all suites (scaling excluded)
+  python python/sweep.py --suite scaling                  # timing of 100 steps on 1,2,4,8 CPUs
+  python python/sweep.py --suite resolution amr           # nx32 ... nx512 and AMR base 32 + 5 levels
+
+Runs that are already 'ok' in runs/summary.csv are not run again (use --force to run them again).
 
 Each run gets its own folder:  runs/<suite>/<name>/
   amrvac.par        full .par file (base amrvac.par + the changes of this run)
@@ -21,11 +24,18 @@ All runs are listed in runs/summary.csv (wall time, number of steps, scheme, gri
 Suites (assignment items in brackets):
   test        1 run, nx1 = 32, t_max = 0.5                      (pipeline check)
   limiters    tvdlf + threestep/ssprk3, limiter = minmod (ref), woodward, vanleer, koren, cada3   [item 6]
-  fluxes      fourstep/ssprk4 + vanleer, flux = tvdlf, hll, hllc; and onestep + tvd (Roe)          [item 7]
-  steppers    hllc + vanleer, time stepper = twostep (PC, ssprk2), threestep ssprk3, fourstep, fivestep
-  resolution  group scheme, fixed grid, nx1 = 32, 64, 128, 256 (up to --max-nx1)                 [item 5]
+  fluxes      fourstep/ssprk4 + vanleer, flux = tvdlf, hll, hllc                                  [item 7]
+              (onestep + tvd (Roe) only with --with-roe, see the note below)
+  steppers    hllc + vanleer, time stepper = onestep, twostep (PC, ssprk2), threestep, fourstep, fivestep
+  resolution  group scheme, fixed grid, nx1 = 32, 64, ..., --max-nx1 (default 512)              [item 5]
+              nx1 = 32, 64, 128, 256, 512 gives 2560 ... 655360 cells, i.e. 50^2 ... 800^2 cells
   amr         group scheme, base 32 x 80, levels so that the finest level = --max-nx1             [item 8]
   scaling     100 steps, no I/O, on --np-list CPUs, fixed grid and AMR                            [item 9]
+
+Note on onestep + tvd (Roe): in MPI-AMRVAC 3.3 (and master) flux_scheme = 'tvd' stops at step 0
+in non-Cartesian geometry. In src/mod_finite_difference.t, subroutine centdiff, the line
+    inv_volume=1.d0/block%dvolume
+needs (ixO^S) (line 402 in 3.3, line 442 in master). The run is therefore off by default.
 """
 import argparse
 import csv
@@ -174,7 +184,8 @@ def build_variants(a, suites):
     if "fluxes" in suites:            # assignment item 7
         for fl in ["tvdlf", "hll", "hllc"]:
             add("fluxes", f"fourstep_{fl}", scheme("fourstep", "ssprk4", fl, "vanleer"), fixed)
-        add("fluxes", "onestep_tvd", scheme("onestep", "Forward_Euler", "tvd", "vanleer"), fixed)
+        if a.with_roe:                # off by default: tvd fails in cylindrical geometry (see docstring)
+            add("fluxes", "onestep_tvd", scheme("onestep", "Forward_Euler", "tvd", "vanleer"), fixed)
 
     if "steppers" in suites:          # RK2 / RK3 / RK4 / RK5 comparison
         for st, ti in [("onestep", "Forward_Euler"),
@@ -213,7 +224,9 @@ def main():
     ap.add_argument("--tmax", type=float, default=8.0, help="end time of the sweep runs (default 8 = about 2 t_cc)")
     ap.add_argument("--nsnap", type=int, default=16, help="number of snapshots per run (default 16)")
     ap.add_argument("--nx1", type=int, default=128, help="fixed-grid nx1 for limiters/fluxes/steppers (default 128 = 32 cells/R)")
-    ap.add_argument("--max-nx1", type=int, default=256, help="finest nx1 for resolution and amr (default 256 = 64 cells/R)")
+    ap.add_argument("--max-nx1", type=int, default=512, help="finest nx1 for resolution and amr (default 512 = 128 cells/R)")
+    ap.add_argument("--with-roe", action="store_true",
+                    help="also make the onestep + tvd (Roe) run in the fluxes suite (fails in cylindrical geometry)")
     ap.add_argument("--base-par", default="amrvac.par")
     ap.add_argument("--exe", default="./amrvac")
     ap.add_argument("--mpirun", default="mpirun")
