@@ -1,0 +1,1473 @@
+!=============================================================================
+! Lookup-table support for the rotating galaxy atmosphere.
+!
+! File and expression units are CGS:
+!   coordinates       R, z              [cm]
+!   temperature       T                 [K]
+!   sound speed       cs2               [cm^2 s^-2]
+!   density           rho               [g cm^-3]
+!   velocity          vphi              [cm s^-1]
+!   pressure          P                 [dyn cm^-2]
+!   potential grad.   dphi_dR,dphi_dz   [cm s^-2]
+!   inverse-T grad.   dTinv_dR,dTinv_dz [K^-1 cm^-1]
+!
+! The module is used only while MPI-AMRVAC constructs the initial condition.
+!=============================================================================
+module mod_galaxy_lookup
+  use mod_global_parameters, only: ndim, mype
+  use mod_comm_lib,         only: mpistop
+
+  implicit none
+  private
+
+  integer, parameter :: table_version = 3
+
+  character(len=8), parameter :: thermo_magic = 'AMVTHT03'
+  character(len=8), parameter :: j_magic      = 'AMVJTB03'
+  character(len=8), parameter :: hydro_magic  = 'AMVHYD03'
+
+  !--------------------------------------------------------------------------
+  ! Parameters used by the SymPy expressions.
+  ! All dimensional values supplied here must be in CGS.
+  ! These variables are public so mod_usr can include them in /usr_list/.
+  !--------------------------------------------------------------------------
+
+  ! Gravity parameters
+  double precision, public :: r_s    = 1.0d0
+  double precision, public :: G      = 1.0d0
+  double precision, public :: M_vir  = 1.0d0
+  double precision, public :: m_star = 1.0d0
+  double precision, public :: fc     = 0.1d0
+  double precision, public :: d_halo = 1.0d0
+  double precision, public :: a_star = 0.1d0
+  double precision, public :: b_star = 1.0d0
+
+  ! Temperature parameters
+  double precision, public :: T_CGM = 1.0d0
+  double precision, public :: T_ICM = 1.0d0
+  double precision, public :: T_ISM = 1.0d0
+
+  ! Scale parameters
+  double precision, public :: r0_CGM      = 1.0d0
+  double precision, public :: R0_ISM      = 1.0d0
+  double precision, public :: sigma_R_ISM = 1.0d0
+  double precision, public :: sigma_r_CGM = 1.0d0
+  double precision, public :: z0_ISM      = 1.0d0
+  double precision, public :: sigma_z_ISM = 1.0d0
+
+  double precision, public :: mu    = 0.6d0
+  double precision, public :: rho00 = 1.0d0
+  ! Physical constants in CGS
+  double precision, parameter, public :: k_B = 1.380649d-16
+  double precision, parameter, public :: mp  = 1.67262192369d-24
+
+  ! Lookup coordinates and fields. Coordinates and values remain in CGS.
+  double precision, allocatable, public :: Rgrid(:)
+  double precision, allocatable, public :: Zgrid(:)
+
+  double precision, allocatable, public :: T_tab(:,:)
+  double precision, allocatable, public :: cs2_tab(:,:)
+  double precision, allocatable, public :: dTinv_dR_tab(:,:)
+  double precision, allocatable, public :: dTinv_dz_tab(:,:)
+  double precision, allocatable, public :: dphi_dR_tab(:,:)
+  double precision, allocatable, public :: dphi_dz_tab(:,:)
+  double precision, allocatable, public :: J_tab(:,:)
+  double precision, allocatable, public :: rho_tab(:,:)
+  double precision, allocatable, public :: vphi_tab(:,:)
+  double precision, allocatable, public :: P_tab(:,:)
+
+  public :: create_all_lookup_tables
+  public :: thermo_grid_matches
+  public :: read_thermo_table
+  public :: read_J_table
+  public :: read_hydro_table
+  public :: allocate_lookup_storage
+  public :: validate_loaded_tables
+  public :: interpolate_hydro_block
+
+contains
+
+  pure double precision function safe_sign(value) result(sign_value)
+    double precision, intent(in) :: value
+
+    if (value > 0.0d0) then
+      sign_value = 1.0d0
+    else if (value < 0.0d0) then
+      sign_value = -1.0d0
+    else
+      sign_value = 0.0d0
+    end if
+  end function safe_sign
+
+  !============================================================================
+  ! Expression evaluation
+  !============================================================================
+
+  subroutine evaluate_thermo_point(R, z, T, cs2, dTinv_dR, dTinv_dz, &
+                                   dphi_dR, dphi_dz)
+    double precision, intent(in)  :: R
+    double precision, intent(in)  :: z
+    double precision, intent(out) :: T
+    double precision, intent(out) :: cs2
+    double precision, intent(out) :: dTinv_dR
+    double precision, intent(out) :: dTinv_dz
+    double precision, intent(out) :: dphi_dR
+    double precision, intent(out) :: dphi_dz
+
+    ! R and z are in cm. The module parameters above are directly available
+    ! to every expression inserted here.
+
+    ! === TEMPERATURE SYMPY EXPRESSION ===
+    T = 10**(log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0*tanh((R &
+                 - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs &
+                 (z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - &
+                 R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                 ))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/ &
+                 sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))**log &
+                 (T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                 0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                 sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))
+
+    ! === CS2 SYMPY EXPRESSION ===
+    cs2 = k_B * T / (mu * mp)
+
+    ! === dTINV_DR SYMPY EXPRESSION ===
+    dTinv_dR = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
+                   tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
+                   tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
+                   R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
+                   2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                   0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                   sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
+                   8.0d0*R*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                   sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                   sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                   sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
+                   T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                   T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
+                   z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
+                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
+                   T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                   abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
+                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                   T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((R - R0_ISM)/ &
+                   sigma_R_ISM)**2)*log(T_CGM/T_ISM)/sigma_R_ISM + 2*10**(2*abs(log( &
+                   T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                   T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
+                   T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                   z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
+                   )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
+                   sigma_z_ISM) + 2)*((1.0d0/2.0d0)*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
+                   R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                   2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
+                   sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                   2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/sigma_R_ISM)**2)*log &
+                   (T_CGM)/(sigma_R_ISM*2.3025850929940457d0) - 1.0d0/2.0d0*T_CGM** &
+                   ((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                   abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0* &
+                   (tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
+                   sigma_z_ISM))/2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/ &
+                   sigma_R_ISM)**2)*log(T_ISM)/(sigma_R_ISM*2.3025850929940457d0))* &
+                   2.3025850929940457d0*merge(0d0, log(T_CGM**( &
+                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))/abs( &
+                   log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) &
+                  + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
+                  T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))), abs &
+                  (log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM &
+                  ) + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
+                  T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))) <= tiny(1.0d0)&
+                  ))*log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                   0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                   sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
+                   2.3025850929940457d0/log(T_CGM)
+
+
+    ! === dTINV_DZ SYMPY EXPRESSION ===
+    dTinv_dz = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
+                     tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
+                     tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
+                     R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
+                     2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                     0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                     sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
+                     8.0d0*z*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                     sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                     sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                     sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
+                     T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                     T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
+                     z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
+                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
+                     T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                     abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
+                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                     T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((z0_ISM - abs(z))/ &
+                     sigma_z_ISM)**2)*log(T_CGM/T_ISM)*safe_sign(z) &
+                     /sigma_z_ISM + 2*10**(2*abs(log(T_CGM**( &
+                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                     T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
+                     T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                     z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
+                     )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
+                     sigma_z_ISM) + 2)*(-1.0d0/2.0d0*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
+                     R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                     2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
+                     sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                     2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
+                     )*log(T_CGM)*safe_sign(z)/( &
+                     sigma_z_ISM*2.3025850929940457d0) + (1.0d0/2.0d0)*T_CGM**((1.0d0/ &
+                     2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
+                     sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R &
+                     - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                     2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
+                     )*log(T_ISM)*safe_sign(z)/( &
+                     sigma_z_ISM*2.3025850929940457d0))*2.3025850929940457d0*merge( &
+                     0d0, log(T_CGM**(0.21714724095162591d0*tanh((R - &
+                     R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                     ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
+                    /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
+                    sigma_z_ISM)))/abs(log(T_CGM**(0.21714724095162591d0*tanh((R - &
+                    R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                    ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
+                    /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
+                    sigma_z_ISM)))), abs(log(T_CGM**(0.21714724095162591d0*tanh((R - &
+                    R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                     ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
+                     /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
+                     sigma_z_ISM)))) <= tiny(1.0d0)))*log(T_CGM**0.10857362047581296d0*(T_CGM/ &
+                     T_ICM)**(0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2)) &
+                     /sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
+                     2.3025850929940457d0/log(T_CGM)
+
+
+    ! === DPHI_DR SYMPY EXPRESSION ===
+    dphi_dR = G*M_star*R/(R**2 + a_star**2*(b_star**2 + z**2))**(3.0d0/2.0d0) + &
+                 G*M_vir*R*log(1.0d0 + sqrt(R**2 + d_halo**2 + z**2)/r_s)/(fc*(R &
+                 **2 + d_halo**2 + z**2)**(3.0d0/2.0d0)) - G*M_vir*R/(fc*r_s*(1 + &
+                 sqrt(R**2 + d_halo**2 + z**2)/r_s)*(R**2 + d_halo**2 + z**2))
+
+    ! === DPHI_DZ SYMPY EXPRESSION ===
+    dphi_dz = G*M_star*a_star**2*z/(R**2 + a_star**2*(b_star**2 + z**2))**(3.0d0 &
+                 /2.0d0) + G*M_vir*z*log(1.0d0 + sqrt(R**2 + d_halo**2 + z**2)/r_s &
+                 )/(fc*(R**2 + d_halo**2 + z**2)**(3.0d0/2.0d0)) - G*M_vir*z/(fc &
+                 *r_s*(1 + sqrt(R**2 + d_halo**2 + z**2)/r_s)*(R**2 + d_halo**2 + &
+                 z**2))
+  end subroutine evaluate_thermo_point
+
+  !============================================================================
+  ! Table construction
+  !============================================================================
+
+  subroutine create_all_lookup_tables(thermo_file, j_file, hydro_file, &
+                                      R, Z, reference_R_index)
+    character(len=*), intent(in) :: thermo_file
+    character(len=*), intent(in) :: j_file
+    character(len=*), intent(in) :: hydro_file
+    double precision, intent(in) :: R(:)
+    double precision, intent(in) :: Z(:)
+    integer, intent(in)          :: reference_R_index
+
+    integer :: i, j
+    integer :: nr, nz
+    integer :: midplane_index
+
+    double precision :: dR, dZ
+    double precision :: f_left, f_right
+
+    double precision, allocatable :: T(:,:)
+    double precision, allocatable :: cs2(:,:)
+    double precision, allocatable :: dTinv_dR(:,:)
+    double precision, allocatable :: dTinv_dz(:,:)
+    double precision, allocatable :: dphi_dR(:,:)
+    double precision, allocatable :: dphi_dz(:,:)
+    double precision, allocatable :: integrand(:,:)
+    double precision, allocatable :: K(:,:)
+    double precision, allocatable :: logP_midplane(:)
+    double precision, allocatable :: logP(:,:)
+    double precision, allocatable :: rho(:,:)
+    double precision, allocatable :: vphi(:,:)
+    double precision, allocatable :: P(:,:)
+
+    if (mype /= 0) return
+
+    call validate_axes(R, Z, 'create_all_lookup_tables')
+
+    nr = size(R)
+    nz = size(Z)
+
+    if (reference_R_index < 1 .or. reference_R_index > nr) then
+      call mpistop('create_all_lookup_tables: invalid reference_R_index')
+    end if
+
+    if (rho00 <= 0.0d0) then
+      call mpistop('create_all_lookup_tables: rho00 must be positive')
+    end if
+
+    allocate(T(nr,nz), cs2(nr,nz))
+    allocate(dTinv_dR(nr,nz), dTinv_dz(nr,nz))
+    allocate(dphi_dR(nr,nz), dphi_dz(nr,nz))
+
+    do j = 1, nz
+      do i = 1, nr
+        call evaluate_thermo_point( &
+             R(i), Z(j), T(i,j), cs2(i,j), &
+             dTinv_dR(i,j), dTinv_dz(i,j), &
+             dphi_dR(i,j), dphi_dz(i,j))
+      end do
+    end do
+
+    if (minval(cs2) <= 0.0d0) then
+      call mpistop('create_all_lookup_tables: cs2 must be positive; insert SymPy expressions')
+    end if
+
+    call write_thermo_table(thermo_file, R, Z, T, cs2, &
+                            dTinv_dR, dTinv_dz, dphi_dR, dphi_dz)
+
+    ! K is integrated over the complete global lookup Z range for every R.
+    allocate(integrand(nr,nz), K(nr,nz))
+
+    integrand = dphi_dR*dTinv_dz - dphi_dz*dTinv_dR
+    K(:,1) = 0.0d0
+
+    do j = 2, nz
+      dZ = Z(j) - Z(j-1)
+      K(:,j) = K(:,j-1) + 0.5d0*dZ * &
+               (integrand(:,j-1) + integrand(:,j))
+    end do
+
+    K = T*K
+    call write_J_table(j_file, R, Z, K)
+
+    ! The radial pressure integral is evaluated over the complete R axis.
+    ! The vertical pressure integral is evaluated upward and downward from
+    ! the lookup coordinate nearest z=0 over the complete Z axis.
+    midplane_index = minloc(abs(Z), dim=1)
+
+    allocate(logP_midplane(nr), logP(nr,nz))
+    allocate(rho(nr,nz), vphi(nr,nz), P(nr,nz))
+
+    logP_midplane(reference_R_index) = &
+         log(rho00*cs2(reference_R_index,midplane_index))
+
+    do i = reference_R_index + 1, nr
+      dR = R(i) - R(i-1)
+
+      f_left = (K(i-1,midplane_index) - dphi_dR(i-1,midplane_index)) / &
+               cs2(i-1,midplane_index)
+      f_right = (K(i,midplane_index) - dphi_dR(i,midplane_index)) / &
+                cs2(i,midplane_index)
+
+      logP_midplane(i) = logP_midplane(i-1) + &
+                         0.5d0*dR*(f_left + f_right)
+    end do
+
+    do i = reference_R_index - 1, 1, -1
+      dR = R(i+1) - R(i)
+
+      f_left = (K(i,midplane_index) - dphi_dR(i,midplane_index)) / &
+               cs2(i,midplane_index)
+      f_right = (K(i+1,midplane_index) - dphi_dR(i+1,midplane_index)) / &
+                cs2(i+1,midplane_index)
+
+      logP_midplane(i) = logP_midplane(i+1) - &
+                         0.5d0*dR*(f_left + f_right)
+    end do
+
+    logP(:,midplane_index) = logP_midplane
+
+    do j = midplane_index + 1, nz
+      dZ = Z(j) - Z(j-1)
+
+      do i = 1, nr
+        f_left  = -dphi_dz(i,j-1)/cs2(i,j-1)
+        f_right = -dphi_dz(i,j  )/cs2(i,j  )
+
+        logP(i,j) = logP(i,j-1) + 0.5d0*dZ*(f_left + f_right)
+      end do
+    end do
+
+    do j = midplane_index - 1, 1, -1
+      dZ = Z(j+1) - Z(j)
+
+      do i = 1, nr
+        f_left  = -dphi_dz(i,j  )/cs2(i,j  )
+        f_right = -dphi_dz(i,j+1)/cs2(i,j+1)
+
+        logP(i,j) = logP(i,j+1) - 0.5d0*dZ*(f_left + f_right)
+      end do
+    end do
+
+    P   = exp(logP)
+    rho = P/cs2
+
+    do j = 1, nz
+      do i = 1, nr
+        vphi(i,j) = sqrt(max(0.0d0, R(i)*K(i,j)))
+      end do
+    end do
+
+    call write_hydro_table(hydro_file, R, Z, rho, vphi, P)
+
+    deallocate(T, cs2, dTinv_dR, dTinv_dz, dphi_dR, dphi_dz)
+    deallocate(integrand, K, logP_midplane, logP, rho, vphi, P)
+  end subroutine create_all_lookup_tables
+
+  !============================================================================
+  ! File output
+  !============================================================================
+
+  subroutine write_thermo_table(filename, R, Z, T, cs2, dTinv_dR, &
+                                dTinv_dz, dphi_dR, dphi_dz)
+    character(len=*), intent(in) :: filename
+    double precision, intent(in) :: R(:), Z(:)
+    double precision, intent(in) :: T(:,:), cs2(:,:)
+    double precision, intent(in) :: dTinv_dR(:,:), dTinv_dz(:,:)
+    double precision, intent(in) :: dphi_dR(:,:), dphi_dz(:,:)
+
+    integer :: unit, ios
+    print *, "Creating thermo table"
+    open(newunit=unit, file=trim(filename), status='replace', &
+         action='write', access='stream', form='unformatted', iostat=ios)
+
+    if (ios /= 0) call mpistop('cannot create '//trim(filename))
+
+    write(unit) thermo_magic, table_version, size(R), size(Z)
+    write(unit) R, Z
+    write(unit) T, cs2, dTinv_dR, dTinv_dz, dphi_dR, dphi_dz
+    close(unit)
+  end subroutine write_thermo_table
+
+  subroutine write_J_table(filename, R, Z, K)
+    character(len=*), intent(in) :: filename
+    double precision, intent(in) :: R(:), Z(:), K(:,:)
+
+    integer :: unit, ios
+
+    print *, "Creating J table"
+
+    open(newunit=unit, file=trim(filename), status='replace', &
+         action='write', access='stream', form='unformatted', iostat=ios)
+
+    if (ios /= 0) call mpistop('cannot create '//trim(filename))
+
+    write(unit) j_magic, table_version, size(R), size(Z)
+    write(unit) R, Z
+    write(unit) K
+    close(unit)
+  end subroutine write_J_table
+
+  subroutine write_hydro_table(filename, R, Z, rho, vphi, P)
+    character(len=*), intent(in) :: filename
+    double precision, intent(in) :: R(:), Z(:)
+    double precision, intent(in) :: rho(:,:), vphi(:,:), P(:,:)
+
+    integer :: unit, ios
+
+    print *, "Creating hydro table"
+
+    open(newunit=unit, file=trim(filename), status='replace', &
+         action='write', access='stream', form='unformatted', iostat=ios)
+
+    if (ios /= 0) call mpistop('cannot create '//trim(filename))
+
+    write(unit) hydro_magic, table_version, size(R), size(Z)
+    write(unit) R, Z
+    write(unit) rho, vphi, P
+    close(unit)
+  end subroutine write_hydro_table
+
+  !============================================================================
+  ! File input and validation
+  !============================================================================
+
+  logical function thermo_grid_matches(filename, R, Z) result(matches)
+    character(len=*), intent(in) :: filename
+    double precision, intent(in) :: R(:), Z(:)
+
+    character(len=8) :: magic
+    integer :: unit, ios, version, nr, nz
+    double precision :: tolerance_R, tolerance_Z
+    double precision, allocatable :: file_R(:), file_Z(:)
+
+    matches = .false.
+
+    open(newunit=unit, file=trim(filename), status='old', &
+         action='read', access='stream', form='unformatted', iostat=ios)
+    if (ios /= 0) return
+
+    read(unit, iostat=ios) magic, version, nr, nz
+
+    if (ios /= 0 .or. magic /= thermo_magic .or. &
+        version /= table_version .or. nr /= size(R) .or. nz /= size(Z)) then
+      close(unit)
+      return
+    end if
+
+    allocate(file_R(nr), file_Z(nz))
+    read(unit, iostat=ios) file_R, file_Z
+    close(unit)
+
+    if (ios == 0) then
+      tolerance_R = 64.0d0*epsilon(1.0d0)*max(1.0d0, maxval(abs(R)))
+      tolerance_Z = 64.0d0*epsilon(1.0d0)*max(1.0d0, maxval(abs(Z)))
+
+      matches = maxval(abs(file_R-R)) <= tolerance_R .and. &
+                maxval(abs(file_Z-Z)) <= tolerance_Z
+    end if
+
+    deallocate(file_R, file_Z)
+  end function thermo_grid_matches
+
+  subroutine read_table_header(filename, expected_magic, unit, nr, nz)
+    character(len=*), intent(in)  :: filename
+    character(len=*), intent(in)  :: expected_magic
+    integer, intent(out)          :: unit, nr, nz
+
+    character(len=8) :: magic
+    integer :: ios, version
+
+    open(newunit=unit, file=trim(filename), status='old', &
+         action='read', access='stream', form='unformatted', iostat=ios)
+
+    if (ios /= 0) call mpistop('cannot open '//trim(filename))
+
+    read(unit, iostat=ios) magic, version, nr, nz
+
+    if (ios /= 0 .or. magic /= expected_magic .or. version /= table_version) then
+      call mpistop('invalid or incompatible lookup header in '//trim(filename))
+    end if
+  end subroutine read_table_header
+
+  subroutine replace_axes(R, Z)
+    double precision, intent(in) :: R(:), Z(:)
+
+    if (allocated(Rgrid)) deallocate(Rgrid)
+    if (allocated(Zgrid)) deallocate(Zgrid)
+
+    allocate(Rgrid(size(R)), Zgrid(size(Z)))
+    Rgrid = R
+    Zgrid = Z
+  end subroutine replace_axes
+
+  subroutine read_thermo_table(filename)
+    character(len=*), intent(in) :: filename
+
+    integer :: unit, ios, nr, nz
+    double precision, allocatable :: R(:), Z(:)
+
+    call read_table_header(filename, thermo_magic, unit, nr, nz)
+
+    allocate(R(nr), Z(nz))
+    read(unit) R, Z
+    call replace_axes(R, Z)
+
+    allocate(T_tab(nr,nz), cs2_tab(nr,nz))
+    allocate(dTinv_dR_tab(nr,nz), dTinv_dz_tab(nr,nz))
+    allocate(dphi_dR_tab(nr,nz), dphi_dz_tab(nr,nz))
+
+    read(unit, iostat=ios) T_tab, cs2_tab, dTinv_dR_tab, &
+                            dTinv_dz_tab, dphi_dR_tab, dphi_dz_tab
+    close(unit)
+
+    if (ios /= 0) call mpistop('truncated table: '//trim(filename))
+
+    deallocate(R, Z)
+  end subroutine read_thermo_table
+
+  subroutine read_J_table(filename)
+    character(len=*), intent(in) :: filename
+
+    integer :: unit, ios, nr, nz
+    double precision, allocatable :: R(:), Z(:)
+
+    call read_table_header(filename, j_magic, unit, nr, nz)
+
+    allocate(R(nr), Z(nz))
+    read(unit) R, Z
+    call replace_axes(R, Z)
+
+    allocate(J_tab(nr,nz))
+    read(unit, iostat=ios) J_tab
+    close(unit)
+
+    if (ios /= 0) call mpistop('truncated table: '//trim(filename))
+
+    deallocate(R, Z)
+  end subroutine read_J_table
+
+  subroutine read_hydro_table(filename)
+    character(len=*), intent(in) :: filename
+
+    integer :: unit, ios, nr, nz
+    double precision, allocatable :: R(:), Z(:)
+
+    call read_table_header(filename, hydro_magic, unit, nr, nz)
+
+    allocate(R(nr), Z(nz))
+    read(unit) R, Z
+    call replace_axes(R, Z)
+
+    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz))
+    read(unit, iostat=ios) rho_tab, vphi_tab, P_tab
+    close(unit)
+
+    if (ios /= 0) call mpistop('truncated table: '//trim(filename))
+
+    deallocate(R, Z)
+  end subroutine read_hydro_table
+
+  subroutine allocate_lookup_storage(nr, nz)
+    integer, intent(in) :: nr, nz
+
+    allocate(Rgrid(nr), Zgrid(nz))
+    allocate(T_tab(nr,nz), cs2_tab(nr,nz))
+    allocate(dTinv_dR_tab(nr,nz), dTinv_dz_tab(nr,nz))
+    allocate(dphi_dR_tab(nr,nz), dphi_dz_tab(nr,nz))
+    allocate(J_tab(nr,nz))
+    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz))
+  end subroutine allocate_lookup_storage
+
+  subroutine validate_loaded_tables()
+    call validate_axes(Rgrid, Zgrid, 'lookup tables')
+
+    if (minval(cs2_tab) <= 0.0d0) call mpistop('lookup table contains non-positive cs2')
+    if (minval(rho_tab) <= 0.0d0) call mpistop('lookup table contains non-positive rho')
+    if (minval(P_tab) <= 0.0d0) call mpistop('lookup table contains non-positive pressure')
+  end subroutine validate_loaded_tables
+
+  subroutine validate_axes(R, Z, caller)
+    double precision, intent(in) :: R(:), Z(:)
+    character(len=*), intent(in) :: caller
+
+    integer :: i
+
+    if (size(R) < 2 .or. size(Z) < 2) then
+      call mpistop(trim(caller)//': each lookup axis needs at least two points')
+    end if
+
+    do i = 2, size(R)
+      if (R(i) <= R(i-1)) call mpistop(trim(caller)//': R axis is not increasing')
+    end do
+
+    do i = 2, size(Z)
+      if (Z(i) <= Z(i-1)) call mpistop(trim(caller)//': z axis is not increasing')
+    end do
+  end subroutine validate_axes
+
+  !============================================================================
+  ! Bilinear interpolation
+  !============================================================================
+
+  integer function bracket_index(axis, coordinate) result(index)
+    double precision, intent(in) :: axis(:)
+    double precision, intent(in) :: coordinate
+
+    integer :: lower, upper, middle
+
+    if (coordinate <= axis(1)) then
+      index = 1
+      return
+    end if
+
+    if (coordinate >= axis(size(axis))) then
+      index = size(axis)-1
+      return
+    end if
+
+    lower = 1
+    upper = size(axis)
+
+    do while (upper-lower > 1)
+      middle = (lower+upper)/2
+
+      if (axis(middle) <= coordinate) then
+        lower = middle
+      else
+        upper = middle
+      end if
+    end do
+
+    index = lower
+  end function bracket_index
+
+  double precision function bilinear_interpolate(R, Z, field) result(value)
+    double precision, intent(in) :: R, Z
+    double precision, intent(in) :: field(:,:)
+
+    integer :: i, j
+    double precision :: weight_R, weight_Z
+
+    i = bracket_index(Rgrid, R)
+    j = bracket_index(Zgrid, Z)
+
+    weight_R = (R-Rgrid(i))/(Rgrid(i+1)-Rgrid(i))
+    weight_Z = (Z-Zgrid(j))/(Zgrid(j+1)-Zgrid(j))
+
+    value = (1.0d0-weight_R)*(1.0d0-weight_Z)*field(i,j)     + &
+             weight_R       *(1.0d0-weight_Z)*field(i+1,j)   + &
+            (1.0d0-weight_R)*weight_Z       *field(i,j+1)   + &
+             weight_R       *weight_Z       *field(i+1,j+1)
+  end function bilinear_interpolate
+
+  subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P, cs2)
+    integer, intent(in) :: ixI^L, ixO^L
+
+    double precision, intent(in) :: x(ixI^S,1:ndim)
+
+    double precision, intent(out) :: rho(ixI^S)
+    double precision, intent(out) :: vphi(ixI^S)
+    double precision, intent(out) :: P(ixI^S)
+    double precision, intent(out) :: cs2(ixI^S)
+
+    integer :: ix1, ix2, ix3
+    double precision :: R_cgs, Z_cgs
+
+    ! cylindrical_3D coordinate order for this setup: (R,z,phi).
+    do ix3 = ixOmin3, ixOmax3
+      do ix2 = ixOmin2, ixOmax2
+        do ix1 = ixOmin1, ixOmax1
+          R_cgs = x(ix1,ix2,ix3,1)
+          Z_cgs = x(ix1,ix2,ix3,2)
+
+          rho(ix1,ix2,ix3) = &
+               bilinear_interpolate(R_cgs, Z_cgs, rho_tab)
+          vphi(ix1,ix2,ix3) = &
+               bilinear_interpolate(R_cgs, Z_cgs, vphi_tab)
+          P(ix1,ix2,ix3) = &
+               bilinear_interpolate(R_cgs, Z_cgs, P_tab)
+          cs2(ix1,ix2,ix3) = &
+               bilinear_interpolate(R_cgs, Z_cgs, cs2_tab)
+        end do
+      end do
+    end do
+  end subroutine interpolate_hydro_block
+
+end module mod_galaxy_lookup
+!=============================================================================
+! MPI-AMRVAC user module for lookup-table initialization of a rotating galaxy.
+!
+! cylindrical_3D ordering used by this setup:
+!   coordinates: (R,z,phi)
+!   velocities:  (vR,vz,vphi)
+!
+! Lookup files contain CGS quantities. AMRVAC coordinates are converted to CGS
+! before interpolation, and interpolated primitive variables are converted back
+! to code units before hd_to_conserved is called.
+!=============================================================================
+module mod_usr
+  use mod_hd
+  use mod_galaxy_lookup
+
+  implicit none
+
+  integer, parameter :: filename_length = 512
+
+  ! Lookup-file paths
+  character(len=filename_length) :: thermo_table_file = 'thermo_table.bin'
+  character(len=filename_length) :: J_table_file      = 'J_table.bin'
+  character(len=filename_length) :: hydro_table_file  = 'hydro_table.bin'
+
+  ! Lookup-grid prescription
+  integer :: table_nR = 2048
+  integer :: table_nZ = 2049
+
+  character(len=16) :: R_table_spacing = 'power'
+  character(len=16) :: Z_table_spacing = 'asinh'
+
+  double precision :: R_table_stretch = 2.0d0
+  double precision :: Z_table_stretch = 10.0d0
+
+  ! R index at which rho(R,z=0)=rho00 fixes the hydrostatic normalization.
+  integer :: hydro_reference_R_index = 1
+
+  ! User-specified AMRVAC normalization units, all in CGS.
+  double precision :: usr_unit_length        = 1.0d0  ! cm
+  double precision :: usr_unit_mass = 1.0d0  ! g
+  double precision :: usr_unit_temperature   = 1.0d0  ! K
+
+  logical :: tables_loaded = .false.
+
+  ! Frame tracking 
+  ! The grid moves in +z at frame_vz (lab frame). frame_z is the distance the
+  ! grid moved. Lab-frame vz = grid vz + frame_vz (vr, vphi does not change)
+  logical :: track_frame = .true.
+  double precision :: frame_vz = 0.0d0
+  double precision :: frame_z = 0.0d0
+  integer :: inlet_switches = 0
+
+  ! user parameters (read from &usr_list) 
+  double precision :: v_rel = 0.8d0   ! wind speed / wind sound speed
+  logical :: wind_everywhere = .true. ! .true. : wind fills the box at t=0 (as in the paper)
+
+  ! Wind reference state in AMRVAC code units.
+  double precision :: rho_w = 0.0d0
+  double precision :: p_w   = 0.0d0
+  double precision :: v_w   = 0.0d0
+
+contains
+
+  !============================================================================
+  ! Parameter input and AMRVAC registration
+  !============================================================================
+
+  subroutine usr_params_read(files)
+    character(len=*), intent(in) :: files(:)
+
+    integer :: n
+
+    namelist /usr_list/ &
+         v_rel, wind_everywhere, track_frame, &
+         thermo_table_file, J_table_file, hydro_table_file, &
+         table_nR, table_nZ, &
+         R_table_spacing, Z_table_spacing, &
+         R_table_stretch, Z_table_stretch, &
+         hydro_reference_R_index, &
+         usr_unit_length, usr_unit_mass, usr_unit_temperature, &
+         r_s, G, M_vir, m_star, fc, d_halo, a_star, b_star, &
+         T_CGM, T_ICM, T_ISM, &
+         r0_CGM, R0_ISM, sigma_R_ISM, sigma_r_CGM, &
+         z0_ISM, sigma_z_ISM, mu, rho00
+
+    do n = 1, size(files)
+      open(unitpar, file=trim(files(n)), status='old')
+      read(unitpar, usr_list, end=111)
+111   close(unitpar)
+    end do
+  end subroutine usr_params_read
+
+  subroutine usr_init()
+    call usr_params_read(par_files)
+
+    call validate_user_parameters()
+
+    ! These must be set before hd_activate so AMRVAC derives
+    ! unit_velocity and unit_pressure from the requested normalization.
+    unit_length        = usr_unit_length
+    unit_density       = usr_unit_mass / usr_unit_length**3
+    unit_temperature   = usr_unit_temperature
+
+    usr_set_parameters     => initglobaldata_usr
+    usr_init_one_grid      => initonegrid_usr
+    usr_special_bc         => specialbound_usr
+    usr_aux_output         => extra_var_output
+    usr_add_aux_names      => extra_var_names_output
+    usr_process_adv_global => follow_cloud
+    usr_write_analysis     => cloud_history
+    usr_gravity            => gravity
+
+    call set_coordinate_system('cylindrical_3D')
+    call hd_activate()
+  end subroutine usr_init
+
+  subroutine validate_user_parameters()
+    if (usr_unit_length      <= 0.0d0 .or. &
+        usr_unit_mass        <= 0.0d0 .or. &
+        usr_unit_temperature <= 0.0d0) then
+      call mpistop('all normalization units must be positive')
+    end if
+
+    if (table_nR < 2 .or. table_nZ < 2) then
+      call mpistop('table_nR and table_nZ must both be at least 2')
+    end if
+
+    if (mu <= 0.0d0) call mpistop('mu must be positive')
+    if (rho00 <= 0.0d0) call mpistop('rho00 must be positive')
+  end subroutine validate_user_parameters
+
+  subroutine specialbound_usr(qdt, qt, ixI^L, ixO^L, iB, w, x)
+    use mod_global_parameters
+    integer, intent(in)             :: ixI^L, ixO^L, iB
+    double precision, intent(in)    :: qdt, qt, x(ixI^S, 1:ndim)
+    double precision, intent(inout) :: w(ixI^S, 1:nw)
+
+    select case (3)
+      case (3)
+        w(ixO^S, rho_)   = rho_w
+        w(ixO^S, mom(1)) = 0.0d0
+        w(ixO^S, mom(3)) = 0.0d0
+        w(ixO^S, mom(2)) = v_w - frame_vz
+        w(ixO^S, p_)     = p_w
+        if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.0d0
+        call eos%to_conserved(ixI^L, ixO^L, w, x)
+      case default
+        call mpistop('specialbound_usr: only the lower z boundary is special')
+    end select
+ end subroutine specialbound_usr
+
+  !Extra output variables for ParaView:
+  !T = p / rho (temperature in code units)
+  !rhotr = rho * tracer (blob marker)
+  !logrho = log10(rho)
+  !v2_lab = v2 + frame_vz (lab frame)
+  !y_lab = y + frame_y (lab frame)
+  subroutine extra_var_output(ixI^L, ixO^L, w, x, normconv)
+    use mod_global_parameters
+    use mod_physics
+    integer, intent(in) :: ixI^L, ixO^L
+    double precision, intent(in) :: x(ixI^S, 1:ndim)
+    double precision :: w(ixI^S, nw+nwauxio)
+    double precision :: normconv(0:nw+nwauxio)
+    double precision :: wlocal(ixI^S, 1:nw), pth(ixI^S)
+    wlocal(ixI^S, 1:nw) = w(ixI^S, 1:nw)
+    call phys_get_pthermal(wlocal, x, ixI^L, ixO^L, pth)
+    w(ixO^S, nw+1) = pth(ixO^S) / w(ixO^S, rho_)
+    if (hd_n_tracer > 0) then
+       w(ixO^S, nw+2) = w(ixO^S, rho_) * w(ixO^S, tracer(1))
+    else
+       w(ixO^S, nw+2) = 0.0d0
+    end if
+    w(ixO^S, nw+3) = dlog10(w(ixO^S, rho_))
+
+   !Lab frame values (w is conserved here, so v2 = m2/rho) 
+    w(ixO^S, nw+4) = w(ixO^S, mom(2)) / w(ixO^S, rho_) + frame_vz
+    w(ixO^S, nw+5) = x(ixO^S, 2) + frame_z
+
+  end subroutine extra_var_output
+
+  subroutine extra_var_names_output(varnames)
+    character(len=*) :: varnames
+    varnames = 'T rhotr logrho v2_lab z_lab'
+  end subroutine extra_var_names_output
+
+! Tracer-weighted integrals over all leaf cells (all MPI processes).
+  ! w(tracer) is advected like a density, and it is proportional to the cloud gas mass, so it is the weight. 
+  ! dvolume is the true cell volume (includes factor r in cylindrical coords), so this is correct for Cartesian and axisymmetric runs.
+  ! sums(1) = total weight | sums(2) = weight * v1 | sums(3) = weight * v2 (grid frame) | sums(4) = weight * v3 | sums(5) = weight * x1 | sums(6) = weight * x2 (grid frame) | sums(7) = weight * x3
+  !In cylindrical_3D: 1 = r, 2 = z, 3 = phi. The mean v_r and mean r are not 0.
+
+  subroutine cloud_moments(sums)
+    use mod_global_parameters
+    double precision, intent(out) :: sums(7)
+    integer :: iigrid, igrid, ierr
+    double precision :: local(7)
+    double precision :: q(ixG^T), rho(ixG^T)
+
+    local = 0.0d0
+    do iigrid = 1, igridstail
+       igrid = igrids(iigrid)
+       rho(ixM^T) = ps(igrid)%w(ixM^T, rho_)
+       ! Weight = clipped tracer * cell volume. Do not clip the evolved tracer.
+       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(1))) * ps(igrid)%dvolume(ixM^T)
+       local(1) = local(1) + sum(q(ixM^T))
+       local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
+       local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
+       local(4) = local(4) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
+       local(5) = local(5) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 1))
+       local(6) = local(6) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
+       local(7) = local(7) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
+    end do
+    call MPI_ALLREDUCE(local, sums, 7, MPI_DOUBLE_PRECISION, MPI_SUM, icomm, ierr)
+  end subroutine cloud_moments
+
+  !ss
+  !Runs after each full time step. Boosts all gas (ghost cells included) by -dv in z, so the mean cloud velocity in the grid frame becomes 0.
+  !The density, tracer and thermal pressure do not change.
+
+  subroutine follow_cloud(iit, qt)
+    use mod_global_parameters
+    use mod_ghostcells_update, only: getbc
+    integer, intent(in) :: iit
+    double precision, intent(in) :: qt
+    integer :: iigrid, igrid
+    double precision :: sums(7), dv, target_vz
+
+    !The step that just ended used the old frame velocity.
+    frame_z = frame_z + frame_vz*dt
+    if (.not. track_frame) return
+
+    call cloud_moments(sums)
+    if (sums(1) <= smalldouble) &
+       call mpistop('track_frame: no cloud material is left in the box')
+    dv = sums(3)/sums(1)
+    target_vz = frame_vz + dv
+
+   !Print when relative wind switches
+    if ((v_w - frame_vz >= 0.0d0) .neqv. (v_w - target_vz >= 0.0d0)) then
+       inlet_switches = inlet_switches + 1
+       if (mype == 0) print *, 'Relative wind reversed: inlet switched at t =', qt + dt
+    end if
+
+    do iigrid = 1, igridstail
+       igrid = igrids(iigrid)
+       !Use the old momentum for the energy update
+       ps(igrid)%w(ixG^T, e_) = ps(igrid)%w(ixG^T, e_) &
+            - dv*ps(igrid)%w(ixG^T, mom(2)) + 0.5d0*ps(igrid)%w(ixG^T, rho_)*dv**2
+       ps(igrid)%w(ixG^T, mom(2)) = ps(igrid)%w(ixG^T, mom(2)) &
+            - ps(igrid)%w(ixG^T, rho_)*dv
+    end do
+    frame_vz = target_vz
+
+    !Update the ghost cells (new inflow speed) before the next dt and regrid.
+    call getbc(qt + dt, dt, ps, iwstart, nwgc)
+  end subroutine follow_cloud
+
+!Writes one row each dtsave_custom to history.csv
+  subroutine cloud_history()
+    use mod_global_parameters
+    double precision       :: sums(7), mean(6)
+    character(len=std_len) :: filename
+    logical, save          :: first_call = .true.
+
+    call cloud_moments(sums)
+    mean = 0.0d0
+    if (sums(1) > smalldouble) mean = sums(2:7)/sums(1)
+
+    if (mype == 0) then
+       filename = trim(base_filename)//'history.csv'
+       if (first_call) then
+          open(unitanalysis, file=trim(filename), status='replace')
+          write(unitanalysis,'(a)') 'time,cloud_weight,vr_grid,vz_grid,vphi_grid,r_grid,z_grid,phi_grid,'// &
+               'frame_vz,frame_z,vz_lab,z_lab,inlet_switches'
+       else
+          open(unitanalysis, file=trim(filename), status='old', position='append')
+       end if
+       write(unitanalysis,'(es24.16,10(",",es24.16))') global_time, sums(1), mean, &
+            frame_vz, frame_z, mean(2) + frame_vz, mean(5) + frame_z, dble(inlet_switches)
+       close(unitanalysis)
+    end if
+    first_call = .false.
+  end subroutine cloud_history
+
+  subroutine gravity(ixI^L,ixO^L,wCT,x,gravity_field)
+    integer, intent(in)             :: ixI^L, ixO^L
+    double precision, intent(in)    :: x(ixI^S,1:ndim)
+    double precision, intent(in)    :: wCT(ixI^S,1:nw)
+    double precision, intent(out)   :: gravity_field(ixI^S,ndim)
+
+    double precision                ::dphi_R(ixI^S), dphi_z(ixI^S)
+
+   dphi_R(ixI^S) = G * M_star * x(ixI^S,1) / (x(ixI^S,1)**2 + a_star**2*(b_star**2 + x(ixI^S,2)**2))**(3.0d0/2.0d0) + &
+              G * M_vir * x(ixI^S,1) * log(1.0d0 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2) / r_s) / (fc * (x(ixI^S,1) &
+              **2 + d_halo**2 + x(ixI^S,2)**2)**(3.0d0/2.0d0)) - G * M_vir * x(ixI^S,1) / (fc*r_s*(1 &
+              + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)/r_s) * (x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2))
+   
+   dphi_z(ixI^S) = G * M_star * a_star**2 * x(ixI^S,2) / (x(ixI^S,1)**2 + a_star**2 * (b_star**2 + x(ixI^S,2)**2))**(3.0d0 &
+               /2.0d0) + G * M_vir * x(ixI^S,2) * log(1.0d0 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2) / r_s &
+               )/(fc * (x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)**(3.0d0/2.0d0)) - G * M_vir * x(ixI^S,2) /(fc &
+                * r_s * (1 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)/r_s) * (x(ixI^S,1)**2 + d_halo**2 &
+               + x(ixI^S,2)**2))
+
+    gravity_field(ixI^S,1) = -dphi_R(ixI^S)
+    gravity_field(ixI^S,2) = -dphi_z(ixI^S)
+
+  end subroutine gravity
+
+  !============================================================================
+  ! Full-domain lookup-grid construction
+  !============================================================================
+
+  subroutine build_full_domain_axes(R, Z)
+    double precision, allocatable, intent(out) :: R(:)
+    double precision, allocatable, intent(out) :: Z(:)
+
+    allocate(R(table_nR), Z(table_nZ))
+
+    call make_axis(xprobmin1, xprobmax1, R_table_spacing, &
+                   R_table_stretch, R, 'R')
+
+    ! cylindrical_3D ordering for this setup is (R,z,phi), so z is direction 2.
+    call make_axis(xprobmin2, xprobmax2, Z_table_spacing, &
+                   Z_table_stretch, Z, 'z')
+
+    ! Mesh bounds are in code units; all lookup coordinates are stored in cm.
+    R = R
+    Z = Z
+  end subroutine build_full_domain_axes
+
+  subroutine make_axis(xmin, xmax, spacing, stretch, axis, label)
+    double precision, intent(in)  :: xmin, xmax
+    double precision, intent(in)  :: stretch
+    character(len=*), intent(in)  :: spacing
+    character(len=*), intent(in)  :: label
+    double precision, intent(out) :: axis(:)
+
+    integer :: i, n
+    double precision :: s, eta
+    double precision :: center, half_width, denominator
+
+    n = size(axis)
+
+    if (n < 2 .or. xmax <= xmin) then
+      call mpistop('invalid '//trim(label)//' lookup axis')
+    end if
+
+    select case (trim(adjustl(spacing)))
+
+    case ('linear')
+      do i = 1, n
+        s = dble(i-1)/dble(n-1)
+        axis(i) = xmin + s*(xmax-xmin)
+      end do
+
+    case ('log')
+      if (xmin <= 0.0d0) then
+        call mpistop(trim(label)//' logarithmic axis requires xmin > 0')
+      end if
+
+      do i = 1, n
+        s = dble(i-1)/dble(n-1)
+        axis(i) = exp(log(xmin) + s*log(xmax/xmin))
+      end do
+
+    case ('power')
+      if (stretch <= 0.0d0) then
+        call mpistop(trim(label)//' power stretch must be positive')
+      end if
+
+      do i = 1, n
+        s = dble(i-1)/dble(n-1)
+        axis(i) = xmin + (xmax-xmin)*s**stretch
+      end do
+
+    case ('asinh')
+      if (stretch <= 0.0d0) then
+        call mpistop(trim(label)//' asinh stretch must be positive')
+      end if
+
+      center      = 0.5d0*(xmin+xmax)
+      half_width  = 0.5d0*(xmax-xmin)
+      denominator = asinh(stretch)
+
+      do i = 1, n
+        eta = -1.0d0 + 2.0d0*dble(i-1)/dble(n-1)
+        axis(i) = center + half_width*asinh(stretch*eta)/denominator
+      end do
+
+    case default
+      call mpistop('unknown '//trim(label)//' spacing mode: '//trim(spacing))
+    end select
+  end subroutine make_axis
+
+  !============================================================================
+  ! File creation, loading and MPI distribution
+  !============================================================================
+
+  subroutine ensure_lookup_files()
+    use mpi
+
+    logical :: thermo_exists, J_exists, hydro_exists
+    logical :: grid_matches, regenerate
+    integer :: ierrmpi
+
+    double precision, allocatable :: R(:), Z(:)
+
+    if (mype == 0) then
+      call build_full_domain_axes(R, Z)
+
+      inquire(file=trim(thermo_table_file), exist=thermo_exists)
+      inquire(file=trim(J_table_file),      exist=J_exists)
+      inquire(file=trim(hydro_table_file),  exist=hydro_exists)
+
+      grid_matches = .false.
+      if (thermo_exists) then
+        grid_matches = thermo_grid_matches(trim(thermo_table_file), R, Z)
+      end if
+
+      regenerate = .not. (thermo_exists .and. J_exists .and. &
+                          hydro_exists .and. grid_matches)
+
+      if (regenerate) then
+        if (hydro_reference_R_index < 1 .or. &
+            hydro_reference_R_index > size(R)) then
+          call mpistop('hydro_reference_R_index is outside Rgrid')
+        end if
+
+        write(*,'(a)') 'Generating the complete lookup-table dependency chain.'
+        write(*,'(a,2(es16.8,1x))') '  R domain [cm]: ', R(1), R(size(R))
+        write(*,'(a,2(es16.8,1x))') '  z domain [cm]: ', Z(1), Z(size(Z))
+
+        call create_all_lookup_tables( &
+             trim(thermo_table_file), trim(J_table_file), &
+             trim(hydro_table_file), R, Z, hydro_reference_R_index)
+      else
+        write(*,'(a)') 'Using existing lookup tables.'
+      end if
+
+      deallocate(R, Z)
+    end if
+
+    ! No rank may read the files before rank zero has finished closing them.
+    call MPI_BARRIER(icomm, ierrmpi)
+    if (ierrmpi /= MPI_SUCCESS) then
+      call mpistop('MPI barrier failed after lookup-table creation')
+    end if
+  end subroutine ensure_lookup_files
+
+  subroutine initglobaldata_usr()
+    use mpi
+
+    integer :: nr, nz, table_size
+    integer :: ierrmpi
+    double precision :: memory_mib
+
+    if (tables_loaded) return
+
+    G = G * unit_mass * unit_time**2 / unit_length**3
+
+    call ensure_lookup_files()
+
+    nr = 0
+    nz = 0
+
+    if (mype == 0) then
+      call read_thermo_table(trim(thermo_table_file))
+      nr = size(Rgrid)
+      nz = size(Zgrid)
+
+      call read_J_table(trim(J_table_file))
+      call read_hydro_table(trim(hydro_table_file))
+      call validate_loaded_tables()
+    end if
+
+    call MPI_BCAST(nr, 1, MPI_INTEGER, 0, icomm, ierrmpi)
+    if (ierrmpi /= MPI_SUCCESS) call mpistop('failed to broadcast table_nR')
+
+    call MPI_BCAST(nz, 1, MPI_INTEGER, 0, icomm, ierrmpi)
+    if (ierrmpi /= MPI_SUCCESS) call mpistop('failed to broadcast table_nZ')
+
+    table_size = nr*nz
+
+    if (mype /= 0) call allocate_lookup_storage(nr, nz)
+
+    call broadcast_double_array(Rgrid, nr, 'Rgrid')
+    call broadcast_double_array(Zgrid, nz, 'Zgrid')
+    call broadcast_double_array(T_tab, table_size, 'T_tab')
+    call broadcast_double_array(cs2_tab, table_size, 'cs2_tab')
+    call broadcast_double_array(dTinv_dR_tab, table_size, 'dTinv_dR_tab')
+    call broadcast_double_array(dTinv_dz_tab, table_size, 'dTinv_dz_tab')
+    call broadcast_double_array(dphi_dR_tab, table_size, 'dphi_dR_tab')
+    call broadcast_double_array(dphi_dz_tab, table_size, 'dphi_dz_tab')
+    call broadcast_double_array(J_tab, table_size, 'J_tab')
+    call broadcast_double_array(rho_tab, table_size, 'rho_tab')
+    call broadcast_double_array(vphi_tab, table_size, 'vphi_tab')
+    call broadcast_double_array(P_tab, table_size, 'P_tab')
+
+    call validate_loaded_tables()
+
+    call set_wind_state_from_lower_boundary()
+
+    tables_loaded = .true.
+
+    if (mype == 0) then
+      memory_mib = 8.0d0*dble(2*nr + 10*table_size)/1024.0d0**2
+
+      write(*,'(a,i0,a,i0)') 'Lookup dimensions: ', nr, ' x ', nz
+      write(*,'(a,f12.2,a)') 'Lookup memory per rank: ', memory_mib, ' MiB'
+    end if
+  end subroutine initglobaldata_usr
+
+  subroutine broadcast_double_array(array, count, label)
+    use mpi
+
+    double precision, intent(inout) :: array(*)
+    integer, intent(in)             :: count
+    character(len=*), intent(in)    :: label
+
+    integer :: ierrmpi
+
+    call MPI_BCAST(array, count, MPI_DOUBLE_PRECISION, 0, icomm, ierrmpi)
+
+    if (ierrmpi /= MPI_SUCCESS) then
+      call mpistop('failed to broadcast '//trim(label))
+    end if
+  end subroutine broadcast_double_array
+
+  !============================================================================
+  ! Per-block initial condition
+  !============================================================================
+
+  subroutine assert_block_inside_lookup(ixI^L, ixO^L, x)
+    integer, intent(in) :: ixI^L, ixO^L
+    double precision, intent(in) :: x(ixI^S,1:ndim)
+
+    double precision :: tolerance_R, tolerance_Z
+    double precision :: block_R_min, block_R_max
+    double precision :: block_Z_min, block_Z_max
+
+    block_R_min = minval(x(ixO^S,1))
+    block_R_max = maxval(x(ixO^S,1))
+    block_Z_min = minval(x(ixO^S,2))
+    block_Z_max = maxval(x(ixO^S,2))
+
+    tolerance_R = 64.0d0*epsilon(1.0d0)*max(1.0d0, maxval(abs(Rgrid)))
+    tolerance_Z = 64.0d0*epsilon(1.0d0)*max(1.0d0, maxval(abs(Zgrid)))
+
+    if (block_R_min < Rgrid(1)-tolerance_R .or. &
+        block_R_max > Rgrid(size(Rgrid))+tolerance_R .or. &
+        block_Z_min < Zgrid(1)-tolerance_Z .or. &
+        block_Z_max > Zgrid(size(Zgrid))+tolerance_Z) then
+      call mpistop('AMRVAC cell centre lies outside the lookup-table domain')
+    end if
+  end subroutine assert_block_inside_lookup
+
+  subroutine initonegrid_usr(ixI^L, ixO^L, w, x)
+    integer, intent(in) :: ixI^L, ixO^L
+
+    double precision, intent(in)    :: x(ixI^S,1:ndim)
+    double precision, intent(inout) :: w(ixI^S,1:nw)
+
+    double precision :: rho(ixI^S)
+    double precision :: vphi(ixI^S)
+    double precision :: P(ixI^S)
+    double precision :: cs2(ixI^S)
+    double precision :: r(ixI^S), wind(ixI^S)
+
+    if (.not. tables_loaded) then
+      call mpistop('initonegrid_usr: lookup tables have not been loaded')
+    end if
+
+    call assert_block_inside_lookup(ixI^L, ixO^L, x)
+
+    call interpolate_hydro_block( &
+         ixI^L, ixO^L, x, &
+         rho, vphi, P, cs2)
+
+    r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
+    wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
+
+    ! Initialize all primitive slots, including tracers, deterministically.
+    w(ixO^S,1:nw) = 0.0d0
+
+    w(ixO^S,rho_) = rho(ixO^S)
+
+    ! cylindrical_3D vector order for this setup: (vR,vz,vphi).
+    w(ixO^S,mom(1)) = 0.0d0
+    w(ixO^S,mom(2)) = wind(ixI^S)
+    w(ixO^S,mom(3)) = vphi(ixO^S)
+
+    ! Use the pressure stored in the coupled hydrostatic table.
+    w(ixO^S,p_) = P(ixO^S)
+
+    call hd_to_conserved(ixI^L, ixO^L, w, x)
+  end subroutine initonegrid_usr
+
+  subroutine set_wind_state_from_lower_boundary()
+    integer :: boundary_R_index
+    integer :: boundary_Z_index
+
+    double precision :: rho_w_cgs
+    double precision :: p_w_cgs
+
+    ! The lower vertical lookup boundary is the first Zgrid point.
+    boundary_Z_index = 1
+
+    ! Sample the scalar wind state at the same radial index used to normalize
+    ! the hydrostatic atmosphere.
+    boundary_R_index = hydro_reference_R_index
+
+    if (.not. allocated(Rgrid)) then
+      call mpistop( &
+          'set_wind_state_from_lower_boundary: Rgrid is not allocated')
+    end if
+
+    if (.not. allocated(Zgrid)) then
+      call mpistop( &
+          'set_wind_state_from_lower_boundary: Zgrid is not allocated')
+    end if
+
+    if (.not. allocated(rho_tab)) then
+      call mpistop( &
+          'set_wind_state_from_lower_boundary: rho_tab is not allocated')
+    end if
+
+    if (.not. allocated(P_tab)) then
+      call mpistop( &
+          'set_wind_state_from_lower_boundary: P_tab is not allocated')
+    end if
+
+    if (boundary_R_index < 1 .or. &
+        boundary_R_index > size(Rgrid)) then
+      call mpistop( &
+          'hydro_reference_R_index is outside the lookup-table R axis')
+    end if
+
+    ! The lookup tables are stored in CGS.
+    rho_w_cgs = rho_tab(boundary_R_index, boundary_Z_index)
+    p_w_cgs   = P_tab(boundary_R_index, boundary_Z_index)
+
+    if (rho_w_cgs <= 0.0d0) then
+      call mpistop( &
+          'non-positive density at the lower lookup boundary')
+    end if
+
+    if (p_w_cgs <= 0.0d0) then
+      call mpistop( &
+          'non-positive pressure at the lower lookup boundary')
+    end if
+
+    ! Convert the CGS boundary state to AMRVAC code units.
+    rho_w = rho_w_cgs
+    p_w   = p_w_cgs
+
+    ! v_rel is assumed to already be expressed in AMRVAC code units.
+    v_w = v_rel
+
+    if (mype == 0) then
+      write(*,'(a)') 'Wind state sampled from the lower lookup boundary:'
+
+      write(*,'(a,i0)') &
+          '  radial lookup index: ', boundary_R_index
+
+      write(*,'(a,es16.8)') &
+          '  R [cm]: ', Rgrid(boundary_R_index)
+
+      write(*,'(a,es16.8)') &
+          '  z [cm]: ', Zgrid(boundary_Z_index)
+
+      write(*,'(a,es16.8)') &
+          '  rho_w [g cm^-3]: ', rho_w_cgs
+
+      write(*,'(a,es16.8)') &
+          '  p_w [dyn cm^-2]: ', p_w_cgs
+
+      write(*,'(a,es16.8)') &
+          '  rho_w [code units]: ', rho_w
+
+      write(*,'(a,es16.8)') &
+          '  p_w [code units]: ', p_w
+
+      write(*,'(a,es16.8)') &
+          '  v_w = v_rel [code units]: ', v_w
+    end if
+  end subroutine set_wind_state_from_lower_boundary
+
+end module mod_usr
