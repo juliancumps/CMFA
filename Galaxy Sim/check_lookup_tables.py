@@ -32,6 +32,7 @@ import os
 import sys
 
 import numpy as np
+import matplotlib.pyplot as plt
 
 
 MAGIC_TO_KIND = {
@@ -300,6 +301,498 @@ def inspect_lookup_tables(
     return tables
 
 
+def number_density_at_centre(
+    hydro: LookupTable,
+    *,
+    mu: float = 0.6,
+) -> float:
+    """Return the number density at R=0, z=0 in cm^-3.
+
+    Assumptions
+    -----------
+    - Rgrid and Zgrid are in kpc.
+    - The hydro-table density is in solar masses per kpc^3.
+    - ``mu`` is the mean molecular weight in proton-mass units.
+    - The density field is named ``rho``.
+    - The table covers R=0 and z=0.
+
+    If the centre does not coincide exactly with a lookup point, bilinear
+    interpolation is used.
+
+    Parameters
+    ----------
+    hydro:
+        Hydro lookup table returned by ``read_lookup_table``.
+
+    mu:
+        Mean molecular weight in units of the proton mass. The default,
+        0.6, is appropriate for a fully ionized gas of approximately
+        primordial composition.
+
+    Returns
+    -------
+    float
+        Number density at R=0, z=0 in cm^-3.
+    """
+    if hydro.kind != "hydro":
+        raise ValueError(
+            f"Expected a hydro table, received {hydro.kind!r}."
+        )
+
+    if "rho" not in hydro.fields:
+        raise KeyError(
+            "The hydro table does not contain a 'rho' field."
+        )
+
+    if mu <= 0.0:
+        raise ValueError("mu must be positive.")
+
+    R = np.asarray(hydro.R, dtype=np.float64)
+    Z = np.asarray(hydro.Z, dtype=np.float64)
+    rho = np.asarray(hydro.fields["rho"], dtype=np.float64)
+    
+    # Unit conversions.
+    solar_mass_g = 1.98847e33
+    kpc_cm = 3.0856775814913673e21
+    proton_mass_g = 1.67262192369e-24
+
+    if rho.shape != (R.size, Z.size):
+        raise ValueError(
+            f"Density shape {rho.shape} does not match "
+            f"the coordinate shape ({R.size}, {Z.size})."
+        )
+
+    if not np.all(np.isfinite(rho)):
+        raise ValueError("The density table contains NaN or infinity.")
+
+    if np.any(np.diff(R) <= 0.0):
+        raise ValueError("Rgrid must be strictly increasing.")
+
+    if np.any(np.diff(Z) <= 0.0):
+        raise ValueError("Zgrid must be strictly increasing.")
+
+    if not (R[0] <= 0.0 <= R[-1]):
+        print(f"Number density at minimal R = : ", rho[0, 320] * solar_mass_g / kpc_cm**3 / (mu * proton_mass_g))
+        raise ValueError(
+            f"R=0 is outside the lookup range [{R[0]}, {R[-1]}] kpc."
+        )
+
+    if not (Z[0] <= 0.0 <= Z[-1]):
+        raise ValueError(
+            f"z=0 is outside the lookup range [{Z[0]}, {Z[-1]}] kpc."
+        )
+
+    # Interpolate along R for every z coordinate.
+    rho_at_R_zero = np.array(
+        [
+            np.interp(0.0, R, rho[:, j])
+            for j in range(Z.size)
+        ],
+        dtype=np.float64,
+    )
+
+    # Interpolate the resulting vertical profile to z=0.
+    rho_centre_msun_kpc3 = float(
+        np.interp(0.0, Z, rho_at_R_zero)
+    )
+
+    if not np.isfinite(rho_centre_msun_kpc3):
+        raise ValueError("The interpolated central density is not finite.")
+
+    if rho_centre_msun_kpc3 <= 0.0:
+        raise ValueError(
+            "The interpolated central density is non-positive: "
+            f"{rho_centre_msun_kpc3:.8e} Msun kpc^-3."
+        )
+
+
+    rho_centre_cgs = (
+        rho_centre_msun_kpc3
+        * solar_mass_g
+        / kpc_cm**3
+    )
+
+    number_density_centre = (
+        rho_centre_cgs
+        / (mu * proton_mass_g)
+    )
+
+    return float(number_density_centre)
+
+def _invalid_value_masks(
+    table: LookupTable,
+    field_names: tuple[str, ...] | list[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return combined NaN, +Inf, and -Inf masks for selected fields.
+
+    Parameters
+    ----------
+    table:
+        A parsed lookup table.
+
+    field_names:
+        Fields to inspect. If omitted, all fields in the table are checked.
+
+    Returns
+    -------
+    nan_mask, positive_inf_mask, negative_inf_mask:
+        Boolean arrays with shape ``(NR, NZ)``.
+
+        A point is marked if at least one selected field contains that type
+        of invalid value at the point.
+    """
+    if field_names is None:
+        field_names = list(table.fields)
+
+    if not field_names:
+        raise ValueError("At least one field must be selected.")
+
+    expected_shape = (table.R.size, table.Z.size)
+
+    nan_mask = np.zeros(expected_shape, dtype=bool)
+    positive_inf_mask = np.zeros(expected_shape, dtype=bool)
+    negative_inf_mask = np.zeros(expected_shape, dtype=bool)
+
+    for name in field_names:
+        if name not in table.fields:
+            raise KeyError(
+                f"Field {name!r} is not present in {table.path}. "
+                f"Available fields: {tuple(table.fields)}"
+            )
+
+        values = np.asarray(table.fields[name])
+
+        if values.shape != expected_shape:
+            raise ValueError(
+                f"Field {name!r} has shape {values.shape}; "
+                f"expected {expected_shape}."
+            )
+
+        nan_mask |= np.isnan(values)
+        positive_inf_mask |= np.isposinf(values)
+        negative_inf_mask |= np.isneginf(values)
+
+    return nan_mask, positive_inf_mask, negative_inf_mask
+
+def plot_invalid_R_histogram(
+    table: LookupTable,
+    *,
+    field_names: tuple[str, ...] | list[str] | None = None,
+    bins: int | np.ndarray = 50,
+    logarithmic_count: bool = False,
+    output_file: str | None = None,
+):
+    """Plot the R locations of NaN and infinite table values.
+
+    For every radial coordinate, the number of invalid z cells is counted.
+    Those counts are then accumulated into the requested R histogram bins.
+
+    Parameters
+    ----------
+    table:
+        Parsed lookup table.
+
+    field_names:
+        Fields to inspect. If omitted, all fields in the table are combined.
+
+        Examples:
+            ["T"]
+            ["T", "cs2"]
+            ["rho", "P"]
+
+    bins:
+        Number of histogram bins, or an explicit array of bin edges in kpc.
+
+    logarithmic_count:
+        If true, use a logarithmic vertical axis.
+
+    output_file:
+        Optional image filename, for example
+        ``"invalid_R_histogram.png"``.
+
+    Returns
+    -------
+    figure, axis, histogram_data
+
+    ``histogram_data`` is a dictionary containing the bin edges and counts.
+    """
+    import matplotlib.pyplot as plt
+
+    nan_mask, positive_inf_mask, negative_inf_mask = (
+        _invalid_value_masks(table, field_names)
+    )
+
+    # Count invalid z cells at each radial coordinate.
+    nan_per_R = np.count_nonzero(nan_mask, axis=1)
+    positive_inf_per_R = np.count_nonzero(positive_inf_mask, axis=1)
+    negative_inf_per_R = np.count_nonzero(negative_inf_mask, axis=1)
+
+    R = np.asarray(table.R, dtype=np.float64)
+
+    nan_counts, edges = np.histogram(
+        R,
+        bins=bins,
+        weights=nan_per_R,
+    )
+
+    positive_inf_counts, _ = np.histogram(
+        R,
+        bins=edges,
+        weights=positive_inf_per_R,
+    )
+
+    negative_inf_counts, _ = np.histogram(
+        R,
+        bins=edges,
+        weights=negative_inf_per_R,
+    )
+
+    widths = np.diff(edges)
+    centres = 0.5*(edges[:-1] + edges[1:])
+
+    figure, axis = plt.subplots(figsize=(9, 5))
+
+    axis.bar(
+        centres,
+        nan_counts,
+        width=widths,
+        align="center",
+        label="NaN",
+        color="tab:red",
+        alpha=0.8,
+    )
+
+    axis.bar(
+        centres,
+        positive_inf_counts,
+        width=widths,
+        align="center",
+        bottom=nan_counts,
+        label="+Inf",
+        color="tab:orange",
+        alpha=0.8,
+    )
+
+    axis.bar(
+        centres,
+        negative_inf_counts,
+        width=widths,
+        align="center",
+        bottom=nan_counts + positive_inf_counts,
+        label="-Inf",
+        color="tab:purple",
+        alpha=0.8,
+    )
+
+    selected = (
+        ", ".join(field_names)
+        if field_names is not None
+        else "all fields"
+    )
+
+    axis.set_title(
+        f"Invalid lookup values versus R\n"
+        f"{table.path.name}: {selected}"
+    )
+    axis.set_xlabel("R [kpc]")
+    axis.set_ylabel("Number of invalid table cells")
+    axis.grid(axis="y", alpha=0.25)
+    axis.legend()
+
+    if logarithmic_count:
+        axis.set_yscale("log")
+
+    total_invalid = int(
+        nan_counts.sum()
+        + positive_inf_counts.sum()
+        + negative_inf_counts.sum()
+    )
+
+    if total_invalid == 0:
+        axis.text(
+            0.5,
+            0.5,
+            "No NaN or infinite values",
+            transform=axis.transAxes,
+            horizontalalignment="center",
+            verticalalignment="center",
+        )
+
+    figure.tight_layout()
+
+    if output_file is not None:
+        figure.savefig(output_file, dpi=200, bbox_inches="tight")
+
+    histogram_data = {
+        "edges": edges,
+        "centres": centres,
+        "nan": nan_counts,
+        "positive_inf": positive_inf_counts,
+        "negative_inf": negative_inf_counts,
+    }
+
+    return figure, axis, histogram_data
+
+def plot_invalid_Z_histogram(
+    table: LookupTable,
+    *,
+    field_names: tuple[str, ...] | list[str] | None = None,
+    bins: int | np.ndarray = 50,
+    logarithmic_count: bool = False,
+    output_file: str | None = None,
+):
+    """Plot the z locations of NaN and infinite table values.
+
+    For every vertical coordinate, the number of invalid radial cells is
+    counted. Those counts are accumulated into the requested z histogram bins.
+
+    Parameters
+    ----------
+    table:
+        Parsed lookup table.
+
+    field_names:
+        Fields to inspect. If omitted, all fields in the table are combined.
+
+    bins:
+        Number of histogram bins, or an explicit array of bin edges in kpc.
+
+    logarithmic_count:
+        If true, use a logarithmic vertical axis.
+
+    output_file:
+        Optional image filename, for example
+        ``"invalid_Z_histogram.png"``.
+
+    Returns
+    -------
+    figure, axis, histogram_data
+    """
+    import matplotlib.pyplot as plt
+
+    nan_mask, positive_inf_mask, negative_inf_mask = (
+        _invalid_value_masks(table, field_names)
+    )
+
+    # Count invalid radial cells at each vertical coordinate.
+    nan_per_Z = np.count_nonzero(nan_mask, axis=0)
+    positive_inf_per_Z = np.count_nonzero(
+        positive_inf_mask,
+        axis=0,
+    )
+    negative_inf_per_Z = np.count_nonzero(
+        negative_inf_mask,
+        axis=0,
+    )
+
+    Z = np.asarray(table.Z, dtype=np.float64)
+
+    nan_counts, edges = np.histogram(
+        Z,
+        bins=bins,
+        weights=nan_per_Z,
+    )
+
+    positive_inf_counts, _ = np.histogram(
+        Z,
+        bins=edges,
+        weights=positive_inf_per_Z,
+    )
+
+    negative_inf_counts, _ = np.histogram(
+        Z,
+        bins=edges,
+        weights=negative_inf_per_Z,
+    )
+
+    widths = np.diff(edges)
+    centres = 0.5*(edges[:-1] + edges[1:])
+
+    figure, axis = plt.subplots(figsize=(9, 5))
+
+    axis.bar(
+        centres,
+        nan_counts,
+        width=widths,
+        align="center",
+        label="NaN",
+        color="tab:red",
+        alpha=0.8,
+    )
+
+    axis.bar(
+        centres,
+        positive_inf_counts,
+        width=widths,
+        align="center",
+        bottom=nan_counts,
+        label="+Inf",
+        color="tab:orange",
+        alpha=0.8,
+    )
+
+    axis.bar(
+        centres,
+        negative_inf_counts,
+        width=widths,
+        align="center",
+        bottom=nan_counts + positive_inf_counts,
+        label="-Inf",
+        color="tab:purple",
+        alpha=0.8,
+    )
+
+    selected = (
+        ", ".join(field_names)
+        if field_names is not None
+        else "all fields"
+    )
+
+    axis.set_title(
+        f"Invalid lookup values versus z\n"
+        f"{table.path.name}: {selected}"
+    )
+    axis.set_xlabel("z [kpc]")
+    axis.set_ylabel("Number of invalid table cells")
+    axis.grid(axis="y", alpha=0.25)
+    axis.legend()
+
+    if logarithmic_count:
+        axis.set_yscale("log")
+
+    total_invalid = int(
+        nan_counts.sum()
+        + positive_inf_counts.sum()
+        + negative_inf_counts.sum()
+    )
+
+    if total_invalid == 0:
+        axis.text(
+            0.5,
+            0.5,
+            "No NaN or infinite values",
+            transform=axis.transAxes,
+            horizontalalignment="center",
+            verticalalignment="center",
+        )
+
+    figure.tight_layout()
+
+    if output_file is not None:
+        figure.savefig(output_file, dpi=200, bbox_inches="tight")
+
+    histogram_data = {
+        "edges": edges,
+        "centres": centres,
+        "nan": nan_counts,
+        "positive_inf": positive_inf_counts,
+        "negative_inf": negative_inf_counts,
+    }
+
+    return figure, axis, histogram_data
+
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--thermo", default="thermo_table.bin")
@@ -319,6 +812,18 @@ def main(argv: Iterable[str] | None = None) -> int:
             tables["thermo"], tables["j"], tables["hydro"],
             equation_tolerance=args.tolerance,
         )
+
+        central_number_density = number_density_at_centre(
+            tables["hydro"],
+            mu=0.6,
+        )
+
+        print("\nCentral density")
+        print(
+            "  Number density at R=0, z=0: "
+            f"{central_number_density:.8e} cm^-3"
+        )
+
         return 1 if issues else 0
     except (OSError, LookupFormatError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

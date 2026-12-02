@@ -58,8 +58,8 @@ module mod_galaxy_lookup
   double precision, public :: mu    = 0.6d0
   double precision, public :: rho00 = 1.0d0
   ! Physical constants in CGS
-  double precision, parameter, public :: k_B = 1.380649d-16
-  double precision, parameter, public :: mp  = 1.67262192369d-24
+  double precision, public :: k_B = 1.380649d-16
+  double precision, public :: mp  = 1.67262192369d-24
 
   ! Lookup coordinates and fields. Coordinates and values remain in CGS.
   double precision, allocatable, public :: Rgrid(:)
@@ -82,6 +82,8 @@ module mod_galaxy_lookup
   public :: read_J_table
   public :: read_hydro_table
   public :: allocate_lookup_storage
+  public :: allocate_hydro_lookup_storage
+  public :: validate_hydro_table
   public :: validate_loaded_tables
   public :: interpolate_hydro_block
 
@@ -103,6 +105,273 @@ contains
   ! Expression evaluation
   !============================================================================
 
+  subroutine evaluate_temperature_and_derivatives( &
+      R, z, T, dTinv_dR, dTinv_dz)
+
+    double precision, intent(in) :: R
+    double precision, intent(in) :: z
+
+    double precision, intent(out) :: T
+    double precision, intent(out) :: dTinv_dR
+    double precision, intent(out) :: dTinv_dz
+
+    double precision :: logT_ISM
+    double precision :: logT_CGM
+    double precision :: logT_ICM
+
+    double precision :: argument_R
+    double precision :: argument_z
+    double precision :: argument_outer
+
+    double precision :: tanh_R
+    double precision :: tanh_z
+    double precision :: tanh_outer
+
+    double precision :: fraction_R
+    double precision :: fraction_z
+    double precision :: fraction_outer
+
+    double precision :: derivative_fraction_R
+    double precision :: derivative_fraction_z
+
+    double precision :: radius
+    double precision :: derivative_outer_R
+    double precision :: derivative_outer_z
+
+    double precision :: logT_R
+    double precision :: logT_z
+    double precision :: logT_galaxy
+    double precision :: logT_total
+
+    double precision :: derivative_logT_R_R
+    double precision :: derivative_logT_z_z
+
+    double precision :: derivative_logT_galaxy_R
+    double precision :: derivative_logT_galaxy_z
+
+    double precision :: derivative_logT_total_R
+    double precision :: derivative_logT_total_z
+
+    double precision :: outer_factor
+    double precision :: outer_coefficient
+
+    double precision :: branch_scale
+    double precision :: branch_tolerance
+
+    !===========================================================================
+    ! Logarithmic temperatures
+    !===========================================================================
+
+    logT_ISM = log10(T_ISM)
+    logT_CGM = log10(T_CGM)
+    logT_ICM = log10(T_ICM)
+
+    !===========================================================================
+    ! ISM-to-CGM transitions
+    !===========================================================================
+
+    argument_R = &
+        (R-R0_ISM)/sigma_R_ISM
+
+    argument_z = &
+        (abs(z)-z0_ISM)/sigma_z_ISM
+
+    tanh_R = tanh(argument_R)
+    tanh_z = tanh(argument_z)
+
+    fraction_R = 0.5d0*(1.0d0+tanh_R)
+    fraction_z = 0.5d0*(1.0d0+tanh_z)
+
+    derivative_fraction_R = &
+        0.5d0*(1.0d0-tanh_R**2) / &
+        sigma_R_ISM
+
+    derivative_fraction_z = &
+        0.5d0*(1.0d0-tanh_z**2) * &
+        safe_sign(z) / sigma_z_ISM
+
+    logT_R = &
+        logT_ISM + &
+        (logT_CGM-logT_ISM)*fraction_R
+
+    logT_z = &
+        logT_ISM + &
+        (logT_CGM-logT_ISM)*fraction_z
+
+    derivative_logT_R_R = &
+        (logT_CGM-logT_ISM)*derivative_fraction_R
+
+    derivative_logT_z_z = &
+        (logT_CGM-logT_ISM)*derivative_fraction_z
+
+    !===========================================================================
+    ! Equation 7: maximum of radial and vertical transition temperatures
+    !
+    ! logT_galaxy = 0.5*(logT_R + logT_z + abs(logT_R-logT_z))
+    !              = max(logT_R,logT_z)
+    !
+    ! Use an explicit branch rather than differentiating ABS through a huge
+    ! symbolic expression.
+    !===========================================================================
+
+    branch_scale = max( &
+        1.0d0, abs(logT_R), abs(logT_z))
+
+    branch_tolerance = &
+        64.0d0*epsilon(1.0d0)*branch_scale
+
+    if (logT_R > logT_z+branch_tolerance) then
+
+      logT_galaxy = logT_R
+
+      derivative_logT_galaxy_R = &
+          derivative_logT_R_R
+
+      derivative_logT_galaxy_z = 0.0d0
+
+    else if (logT_z > logT_R+branch_tolerance) then
+
+      logT_galaxy = logT_z
+
+      derivative_logT_galaxy_R = 0.0d0
+
+      derivative_logT_galaxy_z = &
+          derivative_logT_z_z
+
+    else
+
+      ! The max function is not differentiable at an exact tie. The symmetric
+      ! average is the centred limiting choice and avoids a grid-scale jump.
+      logT_galaxy = 0.5d0*(logT_R+logT_z)
+
+      derivative_logT_galaxy_R = &
+          0.5d0*derivative_logT_R_R
+
+      derivative_logT_galaxy_z = &
+          0.5d0*derivative_logT_z_z
+
+    end if
+
+    !===========================================================================
+    ! CGM-to-ICM spherical transition
+    !===========================================================================
+
+    radius = sqrt(R**2+z**2)
+
+    argument_outer = &
+        (radius-r0_CGM)/sigma_r_CGM
+
+    tanh_outer = tanh(argument_outer)
+
+    fraction_outer = &
+        0.5d0*(1.0d0+tanh_outer)
+
+    if (radius > 0.0d0) then
+
+      derivative_outer_R = &
+          0.5d0*(1.0d0-tanh_outer**2) * &
+          R/(sigma_r_CGM*radius)
+
+      derivative_outer_z = &
+          0.5d0*(1.0d0-tanh_outer**2) * &
+          z/(sigma_r_CGM*radius)
+
+    else
+
+      derivative_outer_R = 0.0d0
+      derivative_outer_z = 0.0d0
+
+    end if
+
+    !===========================================================================
+    ! Equation 8
+    !===========================================================================
+
+    outer_coefficient = &
+        logT_ICM/logT_CGM-1.0d0
+
+    outer_factor = &
+        1.0d0 + &
+        outer_coefficient*fraction_outer
+
+    logT_total = &
+        logT_galaxy*outer_factor
+
+    derivative_logT_total_R = &
+        outer_factor*derivative_logT_galaxy_R + &
+        logT_galaxy*outer_coefficient*derivative_outer_R
+
+    derivative_logT_total_z = &
+        outer_factor*derivative_logT_galaxy_z + &
+        logT_galaxy*outer_coefficient*derivative_outer_z
+
+    !===========================================================================
+    ! Convert log10(T) and its derivatives to T and derivatives of 1/T
+    !
+    ! If L = log10(T):
+    !
+    !     T = 10^L
+    !     d(1/T)/dx = -ln(10)/T * dL/dx
+    !===========================================================================
+
+    T = 10.0d0**logT_total
+
+    dTinv_dR = &
+        -log(10.0d0) * &
+        derivative_logT_total_R / T
+
+    dTinv_dz = &
+        -log(10.0d0) * &
+        derivative_logT_total_z / T
+
+  end subroutine evaluate_temperature_and_derivatives
+  
+  subroutine gravpot_der_R(R, z, dphi_dR)
+    double precision, intent(in) :: R, Z
+    double precision, intent(out) :: dphi_dR
+    double precision :: dPhi_dR_MN, dPhi_dR_DM
+    double precision :: factorMN, dist2, dist1, factorDM, radDist2, term1, term2
+
+
+    factorMN = M_star * G
+    dist2 = z**2.0d0 + b_star**2.0d0
+    dist1 = R**2.0d0 + (a_star + sqrt(dist2))**2.0d0
+    dPhi_dR_MN = R / dist1**(1.5d0)
+    dPhi_dR_MN = dPhi_dR_MN * factorMN
+
+    factorDM = G * M_vir / (fc * r_s)
+    radDist2 = R**2.0d0 + z**2.0d0 + d_halo**2.0d0
+    term1 = r_s * log(1.0d0 + sqrt(radDist2) / r_s) / radDist2**(1.5d0)
+    term2 = 1.0d0 / (radDist2 * (1.0d0 + sqrt(radDist2) / r_s))
+    dPhi_dR_DM = R * (term1 - term2)
+    dPhi_dR_DM = dPhi_dR_DM * factorDM
+
+    dphi_dR = dPhi_dR_DM + dPhi_dR_MN
+  end subroutine gravpot_der_R
+
+  subroutine gravpot_der_z(R, z, dphi_dz)
+    double precision, intent(in) :: R, Z
+    double precision, intent(out) :: dphi_dz
+    double precision :: dPhi_dz_MN, dPhi_dz_DM
+    double precision :: factorMN, dist2, dist1, factorDM, radDist2, term1, term2
+
+    factorMN = M_star * G
+    dist2 = z**2.0d0 + b_star**2.0d0
+    dist1 = R**2.0d0 + (a_star + sqrt(dist2))**2.0d0
+    dPhi_dz_MN = z * (a_star + sqrt(dist2))
+    dPhi_dz_MN = dPhi_dz_MN / (dist1**(1.5d0) * sqrt(dist2))
+    dPhi_dz_MN = dPhi_dz_MN * factorMN
+
+    factorDM = G * M_vir / (fc * r_s)
+    radDist2 = R**2.0d0 + z**2.0d0 + d_halo**2.0d0
+    term1 = r_s * log(1.0d0 + sqrt(radDist2) / r_s) / radDist2**(1.5d0)
+    term2 = 1.0d0 / (radDist2 * (1.0d0 + sqrt(radDist2) / r_s))
+    dPhi_dz_DM = z * (term1 - term2)
+    dPhi_dz_DM = dPhi_dz_DM * factorDM
+
+    dphi_dz = dPhi_dz_DM + dPhi_dz_MN
+  end subroutine gravpot_der_z
+
   subroutine evaluate_thermo_point(R, z, T, cs2, dTinv_dR, dTinv_dz, &
                                    dphi_dR, dphi_dz)
     double precision, intent(in)  :: R
@@ -113,184 +382,185 @@ contains
     double precision, intent(out) :: dTinv_dz
     double precision, intent(out) :: dphi_dR
     double precision, intent(out) :: dphi_dz
+    double precision :: r_sqrt
 
     ! R and z are in cm. The module parameters above are directly available
     ! to every expression inserted here.
 
     ! === TEMPERATURE SYMPY EXPRESSION ===
-    T = 10**(log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0*tanh((R &
-                 - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs &
-                 (z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - &
-                 R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z &
-                 ))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/ &
-                 sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))**log &
-                 (T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
-                 0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                 sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))
+    ! T = 10**(log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0*tanh((R &
+    !              - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs &
+    !              (z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - &
+    !              R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+    !              ))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/ &
+    !              sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))**log &
+    !              (T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+    !              0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+    !              sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))
 
     ! === CS2 SYMPY EXPRESSION ===
+    call evaluate_temperature_and_derivatives( &
+              R, z, T, dTinv_dR, dTinv_dz)
     cs2 = k_B * T / (mu * mp)
 
     ! === dTINV_DR SYMPY EXPRESSION ===
-    dTinv_dR = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
-                   tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
-                   tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
-                   R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
-                   2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
-                   0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                   sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
-                   8.0d0*R*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                   sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                   sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                   sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
-                   T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                   T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
-                   z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
-                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
-                   T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
-                   abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
-                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                   T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((R - R0_ISM)/ &
-                   sigma_R_ISM)**2)*log(T_CGM/T_ISM)/sigma_R_ISM + 2*10**(2*abs(log( &
-                   T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                   T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
-                   T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
-                   z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
-                   )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
-                   sigma_z_ISM) + 2)*((1.0d0/2.0d0)*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
-                   R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
-                   2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
-                   sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
-                   2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/sigma_R_ISM)**2)*log &
-                   (T_CGM)/(sigma_R_ISM*2.3025850929940457d0) - 1.0d0/2.0d0*T_CGM** &
-                   ((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
-                   abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0* &
-                   (tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
-                   sigma_z_ISM))/2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/ &
-                   sigma_R_ISM)**2)*log(T_ISM)/(sigma_R_ISM*2.3025850929940457d0))* &
-                   2.3025850929940457d0*merge(0d0, log(T_CGM**( &
-                   0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                   **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                   0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))/abs( &
-                   log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) &
-                  + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
-                  T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))), abs &
-                  (log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM &
-                  ) + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
-                  T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))) <= tiny(1.0d0)&
-                  ))*log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
-                   0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                   sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
-                   2.3025850929940457d0/log(T_CGM)
+    ! dTinv_dR = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
+                  !  tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
+                  !  tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
+                  !  R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
+                  !  2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                  !  0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                  !  sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
+                  !  8.0d0*R*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                  !  sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                  !  sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                  !  sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
+                  !  T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                  !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                  !  T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
+                  !  z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
+                  !  0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                  !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
+                  !  T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                  !  abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
+                  !  0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                  !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                  !  T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((R - R0_ISM)/ &
+                  !  sigma_R_ISM)**2)*log(T_CGM/T_ISM)/sigma_R_ISM + 2*10**(2*abs(log( &
+                  !  T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                  !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                  !  T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
+                  !  T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                  !  z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
+                  !  )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
+                  !  sigma_z_ISM) + 2)*((1.0d0/2.0d0)*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
+                  !  R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                  !  2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
+                  !  sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                  !  2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/sigma_R_ISM)**2)*log &
+                  !  (T_CGM)/(sigma_R_ISM*2.3025850929940457d0) - 1.0d0/2.0d0*T_CGM** &
+                  !  ((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                  !  abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0* &
+                  !  (tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
+                  !  sigma_z_ISM))/2.3025850929940457d0)*(1 - tanh((R - R0_ISM)/ &
+                  !  sigma_R_ISM)**2)*log(T_ISM)/(sigma_R_ISM*2.3025850929940457d0))* &
+                  !  2.3025850929940457d0*merge(0d0, safe_sign( &
+                  !  log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) &
+                  ! + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
+                  ! T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  ! 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))), abs &
+                  ! (log(T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM &
+                  ! ) + 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))* &
+                  ! T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                  ! 0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))) <= epsilon(1.0d0)&
+                  ! ))*log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                  !  0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                  !  sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
+                  !  2.3025850929940457d0/log(T_CGM)
 
 
     ! === dTINV_DZ SYMPY EXPRESSION ===
-    dTinv_dz = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
-                     tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
-                     tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
-                     R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
-                     2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
-                     0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                     sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
-                     8.0d0*z*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                     sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                     sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
-                     sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
-                     T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                     T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
-                     z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
-                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
-                     T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
-                     abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
-                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                     T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((z0_ISM - abs(z))/ &
-                     sigma_z_ISM)**2)*log(T_CGM/T_ISM)*safe_sign(z) &
-                     /sigma_z_ISM + 2*10**(2*abs(log(T_CGM**( &
-                     0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
-                     **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
-                     0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
-                     T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
-                     T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
-                     z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
-                     )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
-                     sigma_z_ISM) + 2)*(-1.0d0/2.0d0*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
-                     R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
-                     2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
-                     sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
-                     2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
-                     )*log(T_CGM)*safe_sign(z)/( &
-                     sigma_z_ISM*2.3025850929940457d0) + (1.0d0/2.0d0)*T_CGM**((1.0d0/ &
-                     2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
-                     sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R &
-                     - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
-                     2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
-                     )*log(T_ISM)*safe_sign(z)/( &
-                     sigma_z_ISM*2.3025850929940457d0))*2.3025850929940457d0*merge( &
-                     0d0, log(T_CGM**(0.21714724095162591d0*tanh((R - &
-                     R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
-                     ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
-                    /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
-                    sigma_z_ISM)))/abs(log(T_CGM**(0.21714724095162591d0*tanh((R - &
-                    R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
-                    ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
-                    /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
-                    sigma_z_ISM)))), abs(log(T_CGM**(0.21714724095162591d0*tanh((R - &
-                    R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
-                     ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
-                     /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
-                     sigma_z_ISM)))) <= tiny(1.0d0)))*log(T_CGM**0.10857362047581296d0*(T_CGM/ &
-                     T_ICM)**(0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2)) &
-                     /sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
-                     2.3025850929940457d0/log(T_CGM)
+    ! dTinv_dz = -10**(-log((10.0d0**(2.0d0*abs(log(T_CGM**(0.21714724095162591d0* &
+                    !  tanh((R - R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0* &
+                    !  tanh((R - R0_ISM)/sigma_R_ISM) - 0.21714724095162591d0*tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM)))))*T_ISM**4*(T_CGM/T_ISM)**(tanh(( &
+                    !  R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/sigma_z_ISM) + &
+                    !  2.0d0))**log(T_CGM**0.10857362047581296d0*(T_CGM/T_ICM)**( &
+                    !  0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                    !  sigma_r_CGM) - 0.054286810237906478d0)))/log(T_CGM))*(-1.0d0/ &
+                    !  8.0d0*z*(T_CGM/T_ICM)**(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                    !  sigma_r_CGM))*(T_CGM/T_ICM)**(tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                    !  sigma_r_CGM) - 1)*(1 - tanh((r0_CGM - sqrt(R**2 + z**2))/ &
+                    !  sigma_r_CGM)**2)*log(T_CGM/T_ICM)*log(10.0d0**(2.0d0*abs(log( &
+                    !  T_CGM**(0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                    !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                    !  T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM) + 2.0d0))/(sigma_r_CGM*sqrt(R**2 + &
+                    !  z**2)*2.3025850929940457d0) + 10**(-2*abs(log(T_CGM**( &
+                    !  0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                    !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))*( &
+                    !  T_CGM/T_ISM)**(-tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - &
+                    !  abs(z))/sigma_z_ISM) - 2)*(10**(2*abs(log(T_CGM**( &
+                    !  0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                    !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                    !  T_ISM**4*(T_CGM/T_ISM)**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM) + 2)*(1 - tanh((z0_ISM - abs(z))/ &
+                    !  sigma_z_ISM)**2)*log(T_CGM/T_ISM)*safe_sign(z) &
+                    !  /sigma_z_ISM + 2*10**(2*abs(log(T_CGM**( &
+                    !  0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) + &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM))*T_ISM &
+                    !  **(-0.21714724095162591d0*tanh((R - R0_ISM)/sigma_R_ISM) - &
+                    !  0.21714724095162591d0*tanh((z0_ISM - abs(z))/sigma_z_ISM)))))* &
+                    !  T_CGM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*T_ISM**4* &
+                    !  T_ISM**((1.0d0/2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh(( &
+                    !  z0_ISM - abs(z))/sigma_z_ISM))/2.3025850929940457d0)*(T_CGM/T_ISM &
+                    !  )**(tanh((R - R0_ISM)/sigma_R_ISM) - tanh((z0_ISM - abs(z))/ &
+                    !  sigma_z_ISM) + 2)*(-1.0d0/2.0d0*T_CGM**((1.0d0/2.0d0)*(tanh((R - &
+                    !  R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                    !  2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R - R0_ISM)/ &
+                    !  sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                    !  2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
+                    !  )*log(T_CGM)*safe_sign(z)/( &
+                    !  sigma_z_ISM*2.3025850929940457d0) + (1.0d0/2.0d0)*T_CGM**((1.0d0/ &
+                    !  2.0d0)*(tanh((R - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/ &
+                    !  sigma_z_ISM))/2.3025850929940457d0)*T_ISM**(-1.0d0/2.0d0*(tanh((R &
+                    !  - R0_ISM)/sigma_R_ISM) + tanh((z0_ISM - abs(z))/sigma_z_ISM))/ &
+                    !  2.3025850929940457d0)*(1 - tanh((z0_ISM - abs(z))/sigma_z_ISM)**2 &
+                    !  )*log(T_ISM)*safe_sign(z)/( &
+                    !  sigma_z_ISM*2.3025850929940457d0))*2.3025850929940457d0*merge( &
+                    !  0d0, safe_sign(log(T_CGM**(0.21714724095162591d0*tanh((R - &
+                    ! R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                    ! ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
+                    ! /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
+                    ! sigma_z_ISM)))), abs(log(T_CGM**(0.21714724095162591d0*tanh((R - &
+                    ! R0_ISM)/sigma_R_ISM) + 0.21714724095162591d0*tanh((z0_ISM - abs(z &
+                    !  ))/sigma_z_ISM))*T_ISM**(-0.21714724095162591d0*tanh((R - R0_ISM) &
+                    !  /sigma_R_ISM) - 0.21714724095162591d0*tanh((z0_ISM - abs(z))/ &
+                    !  sigma_z_ISM)))) <= epsilon(1.0d0)))*log(T_CGM**0.10857362047581296d0*(T_CGM/ &
+                    !  T_ICM)**(0.054286810237906478d0*tanh((r0_CGM - sqrt(R**2 + z**2)) &
+                    !  /sigma_r_CGM) - 0.054286810237906478d0))/T_ISM**4)* &
+                    !  2.3025850929940457d0/log(T_CGM)
 
+    ! if (R**2 + z**2 == 0) then
+    !   dTinv_dR = 0
+    !   dTinv_dz = 0
+    ! end if
+
+    ! r_sqrt = sqrt(R**2 + d_halo**2 + z**2)
 
     ! === DPHI_DR SYMPY EXPRESSION ===
-    dphi_dR = G*M_star*R/(R**2 + a_star**2*(b_star**2 + z**2))**(3.0d0/2.0d0) + &
-                 G*M_vir*R*log(1.0d0 + sqrt(R**2 + d_halo**2 + z**2)/r_s)/(fc*(R &
-                 **2 + d_halo**2 + z**2)**(3.0d0/2.0d0)) - G*M_vir*R/(fc*r_s*(1 + &
-                 sqrt(R**2 + d_halo**2 + z**2)/r_s)*(R**2 + d_halo**2 + z**2))
+    ! dphi_dR = G*M_star*R/(R**2 + (a_star + sqrt(b_star**2 + z**2))**2)**(1.5d0) + G &
+    !              *M_vir*R*log(1.0d0 + r_sqrt/r_s)/(fc*r_sqrt**(3.0d0)) - G*M_vir*R/(fc*(r_s + &
+    !              r_sqrt)*r_sqrt**2)
 
     ! === DPHI_DZ SYMPY EXPRESSION ===
-    dphi_dz = G*M_star*a_star**2*z/(R**2 + a_star**2*(b_star**2 + z**2))**(3.0d0 &
-                 /2.0d0) + G*M_vir*z*log(1.0d0 + sqrt(R**2 + d_halo**2 + z**2)/r_s &
-                 )/(fc*(R**2 + d_halo**2 + z**2)**(3.0d0/2.0d0)) - G*M_vir*z/(fc &
-                 *r_s*(1 + sqrt(R**2 + d_halo**2 + z**2)/r_s)*(R**2 + d_halo**2 + &
-                 z**2))
+    ! dphi_dz = G*M_star*z*(a_star + sqrt(b_star**2 + z**2))/((R**2 + (a_star + sqrt(b_star**2 + &
+    !              z**2))**2)**(1.5d0)*sqrt(b_star**2 + z**2)) + G*M_vir*z*log( &
+    !              1.0d0 + r_sqrt/r_s)/(fc*r_sqrt**3.0d0) - G*M_vir*z/(fc*(r_s + r_sqrt)*r_sqrt**2)
+
+    call gravpot_der_R(R, z, dphi_dR)
+    call gravpot_der_z(R, z, dphi_dz)
   end subroutine evaluate_thermo_point
 
   !============================================================================
@@ -342,6 +612,13 @@ contains
       call mpistop('create_all_lookup_tables: rho00 must be positive')
     end if
 
+    write(*,'(a,es24.16)') 'G used in lookup      = ', G
+    write(*,'(a,es24.16)') 'M_vir used in lookup  = ', M_vir
+    write(*,'(a,es24.16)') 'M_star used in lookup = ', M_star
+    write(*,'(a,es24.16)') 'r_s used in lookup    = ', r_s
+    write(*,'(a,es24.16)') 'fc used in lookup     = ', fc
+    write(*,'(a,es24.16)') 'd_halo used in lookup = ', d_halo
+
     allocate(T(nr,nz), cs2(nr,nz))
     allocate(dTinv_dR(nr,nz), dTinv_dz(nr,nz))
     allocate(dphi_dR(nr,nz), dphi_dz(nr,nz))
@@ -364,8 +641,76 @@ contains
 
     ! K is integrated over the complete global lookup Z range for every R.
     allocate(integrand(nr,nz), K(nr,nz))
+    if (mype == 0) then
+      write(*,'(a,es24.16)') 'minimum T = ', minval(T)
+      write(*,'(a,es24.16)') 'maximum T = ', maxval(T)
+      write(*,'(a,es24.16)') 'T range   = ', maxval(T)-minval(T)
+
+      write(*,'(a,es24.16)') &
+          'relative T range = ', &
+          (maxval(T)-minval(T)) / &
+          max(maxval(abs(T)), tiny(1.0d0))
+    end if
+    if (mype == 0) then
+      write(*,'(a,es24.16)') &
+          'min dTinv_dR = ', minval(dTinv_dR)
+      write(*,'(a,es24.16)') &
+          'max dTinv_dR = ', maxval(dTinv_dR)
+      write(*,'(a,es24.16)') &
+          'max |dTinv_dR| = ', maxval(abs(dTinv_dR))
+      write(*,'(a,i0)') &
+          'nonzero dTinv_dR cells = ', count(dTinv_dR /= 0.0d0)
+
+      write(*,'(a,es24.16)') &
+          'min dTinv_dz = ', minval(dTinv_dz)
+      write(*,'(a,es24.16)') &
+          'max dTinv_dz = ', maxval(dTinv_dz)
+      write(*,'(a,es24.16)') &
+          'max |dTinv_dz| = ', maxval(abs(dTinv_dz))
+      write(*,'(a,i0)') &
+          'nonzero dTinv_dz cells = ', count(dTinv_dz /= 0.0d0)
+
+      write(*,'(a,es24.16)') &
+          'max |dphi_dR| = ', maxval(abs(dphi_dR))
+      write(*,'(a,i0)') &
+          'nonzero dphi_dR cells = ', count(dphi_dR /= 0.0d0)
+
+      write(*,'(a,es24.16)') &
+          'max |dphi_dz| = ', maxval(abs(dphi_dz))
+      write(*,'(a,i0)') &
+          'nonzero dphi_dz cells = ', count(dphi_dz /= 0.0d0)
+
+      write(*,'(a,es24.16)') &
+          'max |dphi_dR*dTinv_dz| = ', &
+          maxval(abs(dphi_dR*dTinv_dz))
+      write(*,'(a,i0)') &
+          'nonzero first-product cells = ', &
+          count(dphi_dR*dTinv_dz /= 0.0d0)
+
+      write(*,'(a,es24.16)') &
+          'max |dphi_dz*dTinv_dR| = ', &
+          maxval(abs(dphi_dz*dTinv_dR))
+      write(*,'(a,i0)') &
+          'nonzero second-product cells = ', &
+          count(dphi_dz*dTinv_dR /= 0.0d0)
+    end if
 
     integrand = dphi_dR*dTinv_dz - dphi_dz*dTinv_dR
+
+    if (mype == 0) then
+      write(*,'(a,es24.16)') &
+          'min J integrand = ', minval(integrand)
+
+      write(*,'(a,es24.16)') &
+          'max J integrand = ', maxval(integrand)
+
+      write(*,'(a,es24.16)') &
+          'max |J integrand| = ', maxval(abs(integrand))
+
+      write(*,'(a,i0)') &
+          'nonzero J-integrand cells = ', count(integrand /= 0.0d0)
+    end if
+
     K(:,1) = 0.0d0
 
     do j = 2, nz
@@ -374,7 +719,33 @@ contains
                (integrand(:,j-1) + integrand(:,j))
     end do
 
+    if (mype == 0) then
+      write(*,'(a,es24.16)') &
+          'raw integral minimum = ', minval(K)
+
+      write(*,'(a,es24.16)') &
+          'raw integral maximum = ', maxval(K)
+
+      write(*,'(a,es24.16)') &
+          'raw integral max abs = ', maxval(abs(K))
+    end if
+
     K = T*K
+
+    if (mype == 0) then
+      write(*,'(a,es24.16)') &
+          'final J minimum = ', minval(K)
+
+      write(*,'(a,es24.16)') &
+          'final J maximum = ', maxval(K)
+
+      write(*,'(a,es24.16)') &
+          'final J max abs = ', maxval(abs(K))
+
+      write(*,'(a,i0)') &
+          'nonzero final J cells = ', count(K /= 0.0d0)
+    end if
+
     call write_J_table(j_file, R, Z, K)
 
     ! The radial pressure integral is evaluated over the complete R axis.
@@ -387,6 +758,8 @@ contains
 
     logP_midplane(reference_R_index) = &
          log(rho00*cs2(reference_R_index,midplane_index))
+
+    print *, "Radial coordinate of reference index: ", R(reference_R_index)
 
     do i = reference_R_index + 1, nr
       dR = R(i) - R(i-1)
@@ -401,6 +774,7 @@ contains
     end do
 
     do i = reference_R_index - 1, 1, -1
+      print *, "second loop"
       dR = R(i+1) - R(i)
 
       f_left = (K(i,midplane_index) - dphi_dR(i,midplane_index)) / &
@@ -666,6 +1040,18 @@ contains
     allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz))
   end subroutine allocate_lookup_storage
 
+  subroutine allocate_hydro_lookup_storage(nr, nz)
+    integer, intent(in) :: nr
+    integer, intent(in) :: nz
+
+    allocate(Rgrid(nr))
+    allocate(Zgrid(nz))
+
+    allocate(rho_tab(nr,nz))
+    allocate(vphi_tab(nr,nz))
+    allocate(P_tab(nr,nz))
+  end subroutine allocate_hydro_lookup_storage
+
   subroutine validate_loaded_tables()
     call validate_axes(Rgrid, Zgrid, 'lookup tables')
 
@@ -673,6 +1059,79 @@ contains
     if (minval(rho_tab) <= 0.0d0) call mpistop('lookup table contains non-positive rho')
     if (minval(P_tab) <= 0.0d0) call mpistop('lookup table contains non-positive pressure')
   end subroutine validate_loaded_tables
+
+  subroutine validate_hydro_table()
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+
+    ! Coordinate arrays
+    if (.not. allocated(Rgrid)) then
+      call mpistop('validate_hydro_table: Rgrid is not allocated')
+    end if
+
+    if (.not. allocated(Zgrid)) then
+      call mpistop('validate_hydro_table: Zgrid is not allocated')
+    end if
+
+    call validate_axes(Rgrid, Zgrid, 'hydro lookup table')
+
+    ! Hydro fields
+    if (.not. allocated(rho_tab)) then
+      call mpistop('validate_hydro_table: rho_tab is not allocated')
+    end if
+
+    if (.not. allocated(vphi_tab)) then
+      call mpistop('validate_hydro_table: vphi_tab is not allocated')
+    end if
+
+    if (.not. allocated(P_tab)) then
+      call mpistop('validate_hydro_table: P_tab is not allocated')
+    end if
+
+    ! Dimensions
+    if (size(rho_tab,1) /= size(Rgrid) .or. &
+        size(rho_tab,2) /= size(Zgrid)) then
+      call mpistop( &
+          'validate_hydro_table: rho_tab dimensions do not match axes')
+    end if
+
+    if (size(vphi_tab,1) /= size(Rgrid) .or. &
+        size(vphi_tab,2) /= size(Zgrid)) then
+      call mpistop( &
+          'validate_hydro_table: vphi_tab dimensions do not match axes')
+    end if
+
+    if (size(P_tab,1) /= size(Rgrid) .or. &
+        size(P_tab,2) /= size(Zgrid)) then
+      call mpistop( &
+          'validate_hydro_table: P_tab dimensions do not match axes')
+    end if
+
+    ! Finite values
+    if (.not. all(ieee_is_finite(rho_tab))) then
+      call mpistop('hydro lookup table contains non-finite rho')
+    end if
+
+    if (.not. all(ieee_is_finite(vphi_tab))) then
+      call mpistop('hydro lookup table contains non-finite vphi')
+    end if
+
+    if (.not. all(ieee_is_finite(P_tab))) then
+      call mpistop('hydro lookup table contains non-finite pressure')
+    end if
+
+    ! Physical values
+    if (minval(rho_tab) <= 0.0d0) then
+      call mpistop('hydro lookup table contains non-positive rho')
+    end if
+
+    if (minval(P_tab) <= 0.0d0) then
+      call mpistop('hydro lookup table contains non-positive pressure')
+    end if
+
+    if (minval(vphi_tab) < 0.0d0) then
+      call mpistop('hydro lookup table contains negative vphi')
+    end if
+  end subroutine validate_hydro_table
 
   subroutine validate_axes(R, Z, caller)
     double precision, intent(in) :: R(:), Z(:)
@@ -748,7 +1207,7 @@ contains
              weight_R       *weight_Z       *field(i+1,j+1)
   end function bilinear_interpolate
 
-  subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P, cs2)
+  subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P)
     integer, intent(in) :: ixI^L, ixO^L
 
     double precision, intent(in) :: x(ixI^S,1:ndim)
@@ -756,7 +1215,7 @@ contains
     double precision, intent(out) :: rho(ixI^S)
     double precision, intent(out) :: vphi(ixI^S)
     double precision, intent(out) :: P(ixI^S)
-    double precision, intent(out) :: cs2(ixI^S)
+    ! double precision, intent(out) :: cs2(ixI^S)
 
     integer :: ix1, ix2, ix3
     double precision :: R_cgs, Z_cgs
@@ -774,8 +1233,8 @@ contains
                bilinear_interpolate(R_cgs, Z_cgs, vphi_tab)
           P(ix1,ix2,ix3) = &
                bilinear_interpolate(R_cgs, Z_cgs, P_tab)
-          cs2(ix1,ix2,ix3) = &
-               bilinear_interpolate(R_cgs, Z_cgs, cs2_tab)
+          ! cs2(ix1,ix2,ix3) = &
+          !      bilinear_interpolate(R_cgs, Z_cgs, cs2_tab)
         end do
       end do
     end do
@@ -865,7 +1324,7 @@ contains
          r_s, G, M_vir, m_star, fc, d_halo, a_star, b_star, &
          T_CGM, T_ICM, T_ISM, &
          r0_CGM, R0_ISM, sigma_R_ISM, sigma_r_CGM, &
-         z0_ISM, sigma_z_ISM, mu, rho00
+         z0_ISM, sigma_z_ISM, mu, rho00, k_B, mp
 
     do n = 1, size(files)
       open(unitpar, file=trim(files(n)), status='old')
@@ -875,6 +1334,7 @@ contains
   end subroutine usr_params_read
 
   subroutine usr_init()
+    use mpi
     call usr_params_read(par_files)
 
     call validate_user_parameters()
@@ -884,6 +1344,17 @@ contains
     unit_length        = usr_unit_length
     unit_density       = usr_unit_mass / usr_unit_length**3
     unit_temperature   = usr_unit_temperature
+
+    if (mype == 0) then
+      write(*,'(a)') 'Units immediately before hd_activate:'
+      write(*,'(a,es24.16)') '  unit_length      = ', unit_length
+      write(*,'(a,es24.16)') '  unit_density     = ', unit_density
+      write(*,'(a,es24.16)') '  unit_temperature = ', unit_temperature
+      write(*,'(a,es24.16)') '  unit_mass        = ', unit_mass
+      write(*,'(a,es24.16)') '  unit_time        = ', unit_time
+      write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
+      write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
+    end if
 
     usr_set_parameters     => initglobaldata_usr
     usr_init_one_grid      => initonegrid_usr
@@ -896,6 +1367,17 @@ contains
 
     call set_coordinate_system('cylindrical_3D')
     call hd_activate()
+
+    if (mype == 0) then
+      write(*,'(a)') 'Units immediately after hd_activate:'
+      write(*,'(a,es24.16)') '  unit_length      = ', unit_length
+      write(*,'(a,es24.16)') '  unit_density     = ', unit_density
+      write(*,'(a,es24.16)') '  unit_temperature = ', unit_temperature
+      write(*,'(a,es24.16)') '  unit_mass        = ', unit_mass
+      write(*,'(a,es24.16)') '  unit_time        = ', unit_time
+      write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
+      write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
+    end if
   end subroutine usr_init
 
   subroutine validate_user_parameters()
@@ -919,7 +1401,7 @@ contains
     double precision, intent(in)    :: qdt, qt, x(ixI^S, 1:ndim)
     double precision, intent(inout) :: w(ixI^S, 1:nw)
 
-    select case (3)
+    select case (iB)
       case (3)
         w(ixO^S, rho_)   = rho_w
         w(ixO^S, mom(1)) = 0.0d0
@@ -927,7 +1409,7 @@ contains
         w(ixO^S, mom(2)) = v_w - frame_vz
         w(ixO^S, p_)     = p_w
         if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.0d0
-        call eos%to_conserved(ixI^L, ixO^L, w, x)
+        call hd_to_conserved(ixI^L, ixO^L, w, x)
       case default
         call mpistop('specialbound_usr: only the lower z boundary is special')
     end select
@@ -1172,10 +1654,453 @@ contains
         axis(i) = center + half_width*asinh(stretch*eta)/denominator
       end do
 
+    case ('sinh')
+
+      if (stretch <= 0.0d0) then
+        call mpistop( &
+            trim(label)//' sinh stretch must be positive')
+      end if
+
+      center      = 0.5d0*(xmin+xmax)
+      half_width  = 0.5d0*(xmax-xmin)
+      denominator = sinh(stretch)
+
+      do i = 1, n
+        eta = -1.0d0 + 2.0d0*dble(i-1)/dble(n-1)
+
+        axis(i) = center + half_width * &
+            sinh(stretch*eta)/denominator
+      end do
+
+    case ('paper')
+
+      select case (trim(adjustl(label)))
+
+      case ('R', 'r')
+        call make_paper_radial_axis(axis, R_table_stretch)
+
+      case ('z', 'Z')
+        call make_paper_vertical_axis(axis, Z_table_stretch)
+
+      case default
+        call mpistop( &
+            'paper spacing is implemented only for R and z')
+      end select
+
     case default
       call mpistop('unknown '//trim(label)//' spacing mode: '//trim(spacing))
     end select
   end subroutine make_axis
+
+  integer function get_oversampling_factor( &
+      stretch, axis_name) result(factor)
+
+    double precision, intent(in) :: stretch
+    character(len=*), intent(in) :: axis_name
+
+    double precision :: tolerance
+
+    tolerance = 64.0d0*epsilon(1.0d0) * &
+        max(1.0d0, abs(stretch))
+
+    if (stretch < 1.0d0) then
+      call mpistop( &
+          trim(axis_name)// &
+          ' paper-grid oversampling factor must be at least 1')
+    end if
+
+    factor = nint(stretch)
+
+    if (abs(stretch-dble(factor)) > tolerance) then
+      call mpistop( &
+          trim(axis_name)// &
+          ' paper-grid oversampling factor must be an integer')
+    end if
+  end function get_oversampling_factor
+
+  subroutine make_paper_radial_axis(axis, oversampling)
+    double precision, intent(out) :: axis(:)
+    double precision, intent(in)  :: oversampling
+
+    integer, parameter :: base_uniform_cells   = 600
+    integer, parameter :: base_stretched_cells = 220
+
+    double precision, parameter :: R_begin       = 0.1d0
+    double precision, parameter :: R_uniform_end = 30.0d0
+    double precision, parameter :: R_end         = 240.0d0
+
+    integer :: factor
+    integer :: n_uniform_cells
+    integer :: n_stretched_cells
+
+    integer :: i
+    integer :: stretched_index
+    integer :: interface_index
+
+    double precision :: dR_uniform
+    double precision :: stretch_ratio
+    double precision :: cell_width
+    double precision :: stretched_length
+
+    factor = get_oversampling_factor( &
+        oversampling, 'radial')
+
+    n_uniform_cells = &
+        factor*base_uniform_cells
+
+    n_stretched_cells = &
+        factor*base_stretched_cells
+
+    if (size(axis) /= &
+        n_uniform_cells+n_stretched_cells+1) then
+
+      if (mype == 0) then
+        write(*,'(a,i0)') &
+            'Paper radial oversampling factor: ', factor
+
+        write(*,'(a,i0)') &
+            'Required table_nR: ', &
+            n_uniform_cells+n_stretched_cells+1
+
+        write(*,'(a,i0)') &
+            'Provided table_nR: ', size(axis)
+      end if
+
+      call mpistop( &
+          'table_nR is inconsistent with paper-grid oversampling')
+    end if
+
+    !===========================================================================
+    ! Uniform inner radial region: 0.1 to 30 kpc
+    !===========================================================================
+
+    dR_uniform = &
+        (R_uniform_end-R_begin) / &
+        dble(n_uniform_cells)
+
+    do i = 1, n_uniform_cells+1
+      axis(i) = &
+          R_begin+dble(i-1)*dR_uniform
+    end do
+
+    interface_index = n_uniform_cells+1
+
+    !===========================================================================
+    ! Geometrically stretched outer region: 30 to 240 kpc
+    !
+    ! Oversampling increases the number of cells while preserving the same
+    ! physical interval. The ratio is therefore recalculated.
+    !===========================================================================
+
+    stretched_length = R_end-R_uniform_end
+
+    stretch_ratio = solve_geometric_ratio( &
+        dR_uniform, &
+        n_stretched_cells, &
+        stretched_length)
+
+    do stretched_index = 1, n_stretched_cells
+      cell_width = &
+          dR_uniform*stretch_ratio**stretched_index
+
+      i = interface_index+stretched_index
+
+      axis(i) = axis(i-1)+cell_width
+    end do
+
+    ! Remove accumulated roundoff at the outer endpoint.
+    axis(size(axis)) = R_end
+
+    if (mype == 0) then
+      write(*,'(a)') &
+          'Paper-like radial lookup axis:'
+
+      write(*,'(a,i0)') &
+          '  oversampling factor: ', factor
+
+      write(*,'(a,i0)') &
+          '  uniform cells: ', n_uniform_cells
+
+      write(*,'(a,i0)') &
+          '  stretched cells: ', n_stretched_cells
+
+      write(*,'(a,i0)') &
+          '  coordinate points: ', size(axis)
+
+      write(*,'(a,es16.8)') &
+          '  uniform width [kpc]: ', dR_uniform
+
+      write(*,'(a,es16.8)') &
+          '  geometric ratio: ', stretch_ratio
+
+      write(*,'(a,es16.8)') &
+          '  first stretched width [kpc]: ', &
+          axis(interface_index+1)-axis(interface_index)
+
+      write(*,'(a,es16.8)') &
+          '  last stretched width [kpc]: ', &
+          axis(size(axis))-axis(size(axis)-1)
+
+      write(*,'(a,2(es16.8,1x))') &
+          '  radial extent [kpc]: ', &
+          axis(1), axis(size(axis))
+    end if
+  end subroutine make_paper_radial_axis
+
+  subroutine make_paper_vertical_axis(axis, oversampling)
+    double precision, intent(out) :: axis(:)
+    double precision, intent(in)  :: oversampling
+
+    integer, parameter :: base_uniform_cells       = 160
+    integer, parameter :: base_stretched_cells_side = 240
+
+    double precision, parameter :: Z_disc = 4.0d0
+    double precision, parameter :: Z_end  = 240.0d0
+
+    integer :: factor
+    integer :: n_uniform_cells
+    integer :: n_stretched_cells_side
+
+    integer :: i
+    integer :: offset
+    integer :: stretched_index
+
+    integer :: lower_interface_index
+    integer :: upper_interface_index
+    integer :: centre_index
+
+    double precision :: dZ_uniform
+    double precision :: stretch_ratio
+    double precision :: cell_width
+    double precision :: stretched_length
+
+    factor = get_oversampling_factor( &
+        oversampling, 'vertical')
+
+    n_uniform_cells = &
+        factor*base_uniform_cells
+
+    n_stretched_cells_side = &
+        factor*base_stretched_cells_side
+
+    if (size(axis) /= &
+        n_uniform_cells + &
+        2*n_stretched_cells_side + 1) then
+
+      if (mype == 0) then
+        write(*,'(a,i0)') &
+            'Paper vertical oversampling factor: ', factor
+
+        write(*,'(a,i0)') &
+            'Required table_nZ: ', &
+            n_uniform_cells + &
+            2*n_stretched_cells_side + 1
+
+        write(*,'(a,i0)') &
+            'Provided table_nZ: ', size(axis)
+      end if
+
+      call mpistop( &
+          'table_nZ is inconsistent with paper-grid oversampling')
+    end if
+
+    !===========================================================================
+    ! Central uniform region: -4 to +4 kpc
+    !===========================================================================
+
+    dZ_uniform = &
+        2.0d0*Z_disc/dble(n_uniform_cells)
+
+    lower_interface_index = &
+        n_stretched_cells_side+1
+
+    upper_interface_index = &
+        lower_interface_index+n_uniform_cells
+
+    centre_index = &
+        lower_interface_index+n_uniform_cells/2
+
+    do offset = 0, n_uniform_cells
+      i = lower_interface_index+offset
+
+      axis(i) = &
+          -Z_disc+dble(offset)*dZ_uniform
+    end do
+
+    ! Force the central coordinate to exactly zero.
+    axis(centre_index) = 0.0d0
+
+    !===========================================================================
+    ! Upper stretched region: +4 to +240 kpc
+    !
+    ! Recalculate the ratio after oversampling so this region still ends at
+    ! exactly +240 kpc.
+    !===========================================================================
+
+    stretched_length = Z_end-Z_disc
+
+    stretch_ratio = solve_geometric_ratio( &
+        dZ_uniform, &
+        n_stretched_cells_side, &
+        stretched_length)
+
+    do stretched_index = 1, n_stretched_cells_side
+      cell_width = &
+          dZ_uniform*stretch_ratio**stretched_index
+
+      i = upper_interface_index+stretched_index
+
+      axis(i) = axis(i-1)+cell_width
+    end do
+
+    !===========================================================================
+    ! Lower stretched region
+    !
+    ! Mirror the upper side to guarantee exact vertical symmetry.
+    !===========================================================================
+
+    do i = 1, n_stretched_cells_side
+      axis(i) = -axis(size(axis)-i+1)
+    end do
+
+    axis(1)          = -Z_end
+    axis(size(axis)) =  Z_end
+
+    if (mype == 0) then
+      write(*,'(a)') &
+          'Paper-like vertical lookup axis:'
+
+      write(*,'(a,i0)') &
+          '  oversampling factor: ', factor
+
+      write(*,'(a,i0)') &
+          '  central uniform cells: ', n_uniform_cells
+
+      write(*,'(a,i0)') &
+          '  stretched cells per side: ', &
+          n_stretched_cells_side
+
+      write(*,'(a,i0)') &
+          '  coordinate points: ', size(axis)
+
+      write(*,'(a,es16.8)') &
+          '  uniform width ', dZ_uniform
+
+      write(*,'(a,es16.8)') &
+          '  geometric ratio: ', stretch_ratio
+
+      write(*,'(a,es16.8)') &
+          '  first upper stretched width ', &
+          axis(upper_interface_index+1) - &
+          axis(upper_interface_index)
+
+      write(*,'(a,es16.8)') &
+          '  last upper stretched width ', &
+          axis(size(axis))-axis(size(axis)-1)
+
+      write(*,'(a,2(es16.8,1x))') &
+          '  vertical extent ', &
+          axis(1), axis(size(axis))
+
+      write(*,'(a,es16.8)') &
+          '  central coordinate ', &
+          axis(centre_index)
+    end if
+  end subroutine make_paper_vertical_axis
+
+  double precision function solve_geometric_ratio( &
+      uniform_width, number_stretched_cells, target_length) &
+      result(ratio)
+
+    double precision, intent(in) :: uniform_width
+    double precision, intent(in) :: target_length
+
+    integer, intent(in) :: number_stretched_cells
+
+    integer :: iteration
+
+    double precision :: lower_ratio
+    double precision :: upper_ratio
+    double precision :: middle_ratio
+    double precision :: represented_length
+
+    if (uniform_width <= 0.0d0) then
+      call mpistop( &
+          'solve_geometric_ratio: uniform width must be positive')
+    end if
+
+    if (number_stretched_cells < 1) then
+      call mpistop( &
+          'solve_geometric_ratio: at least one cell is required')
+    end if
+
+    if (target_length <= &
+        uniform_width*dble(number_stretched_cells)) then
+      call mpistop( &
+          'solve_geometric_ratio: target does not require stretching')
+    end if
+
+    lower_ratio = 1.0d0
+    upper_ratio = 2.0d0
+
+    ! Increase the upper bracket until it spans the requested length.
+    do
+      represented_length = geometric_stretched_length( &
+          uniform_width, upper_ratio, &
+          number_stretched_cells)
+
+      if (represented_length >= target_length) exit
+
+      upper_ratio = 2.0d0*upper_ratio
+
+      if (upper_ratio > 100.0d0) then
+        call mpistop( &
+            'solve_geometric_ratio: failed to bracket ratio')
+      end if
+    end do
+
+    ! Bisection is extremely robust for this monotonic equation.
+    do iteration = 1, 200
+      middle_ratio = 0.5d0*(lower_ratio+upper_ratio)
+
+      represented_length = geometric_stretched_length( &
+          uniform_width, middle_ratio, &
+          number_stretched_cells)
+
+      if (represented_length < target_length) then
+        lower_ratio = middle_ratio
+      else
+        upper_ratio = middle_ratio
+      end if
+
+      if (upper_ratio-lower_ratio <= &
+          32.0d0*epsilon(1.0d0)*middle_ratio) exit
+    end do
+
+    ratio = 0.5d0*(lower_ratio+upper_ratio)
+  end function solve_geometric_ratio
+
+  double precision function geometric_stretched_length( &
+      uniform_width, ratio, number_stretched_cells) &
+      result(length)
+
+    double precision, intent(in) :: uniform_width
+    double precision, intent(in) :: ratio
+
+    integer, intent(in) :: number_stretched_cells
+
+    integer :: k
+
+    double precision :: cell_width
+
+    length = 0.0d0
+    cell_width = uniform_width
+
+    do k = 1, number_stretched_cells
+      cell_width = cell_width*ratio
+      length = length+cell_width
+    end do
+  end function geometric_stretched_length
 
   !============================================================================
   ! File creation, loading and MPI distribution
@@ -1235,13 +2160,26 @@ contains
   subroutine initglobaldata_usr()
     use mpi
 
+
     integer :: nr, nz, table_size
     integer :: ierrmpi
     double precision :: memory_mib
 
-    if (tables_loaded) return
-
+    if (mype == 0) then
+      write(*,'(a)') 'Units at start of initglobaldata_usr:'
+      write(*,'(a,es24.16)') '  unit_length      = ', unit_length
+      write(*,'(a,es24.16)') '  unit_density     = ', unit_density
+      write(*,'(a,es24.16)') '  unit_temperature = ', unit_temperature
+      write(*,'(a,es24.16)') '  unit_mass        = ', unit_mass
+      write(*,'(a,es24.16)') '  unit_time        = ', unit_time
+      write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
+      write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
+    end if
     G = G * unit_mass * unit_time**2 / unit_length**3
+    k_B = k_B * unit_temperature * unit_time**2 / (unit_length**2 * unit_mass) 
+    mp = mp / unit_mass
+
+    if (tables_loaded) return
 
     call ensure_lookup_files()
 
@@ -1249,13 +2187,13 @@ contains
     nz = 0
 
     if (mype == 0) then
-      call read_thermo_table(trim(thermo_table_file))
+      ! call read_thermo_table(trim(thermo_table_file))
+
+      ! call read_J_table(trim(J_table_file))
+      call read_hydro_table(trim(hydro_table_file))
       nr = size(Rgrid)
       nz = size(Zgrid)
-
-      call read_J_table(trim(J_table_file))
-      call read_hydro_table(trim(hydro_table_file))
-      call validate_loaded_tables()
+      call validate_hydro_table()
     end if
 
     call MPI_BCAST(nr, 1, MPI_INTEGER, 0, icomm, ierrmpi)
@@ -1270,18 +2208,18 @@ contains
 
     call broadcast_double_array(Rgrid, nr, 'Rgrid')
     call broadcast_double_array(Zgrid, nz, 'Zgrid')
-    call broadcast_double_array(T_tab, table_size, 'T_tab')
-    call broadcast_double_array(cs2_tab, table_size, 'cs2_tab')
-    call broadcast_double_array(dTinv_dR_tab, table_size, 'dTinv_dR_tab')
-    call broadcast_double_array(dTinv_dz_tab, table_size, 'dTinv_dz_tab')
-    call broadcast_double_array(dphi_dR_tab, table_size, 'dphi_dR_tab')
-    call broadcast_double_array(dphi_dz_tab, table_size, 'dphi_dz_tab')
-    call broadcast_double_array(J_tab, table_size, 'J_tab')
+    ! call broadcast_double_array(T_tab, table_size, 'T_tab')
+    ! call broadcast_double_array(cs2_tab, table_size, 'cs2_tab')
+    ! call broadcast_double_array(dTinv_dR_tab, table_size, 'dTinv_dR_tab')
+    ! call broadcast_double_array(dTinv_dz_tab, table_size, 'dTinv_dz_tab')
+    ! call broadcast_double_array(dphi_dR_tab, table_size, 'dphi_dR_tab')
+    ! call broadcast_double_array(dphi_dz_tab, table_size, 'dphi_dz_tab')
+    ! call broadcast_double_array(J_tab, table_size, 'J_tab')
     call broadcast_double_array(rho_tab, table_size, 'rho_tab')
     call broadcast_double_array(vphi_tab, table_size, 'vphi_tab')
     call broadcast_double_array(P_tab, table_size, 'P_tab')
 
-    call validate_loaded_tables()
+    call validate_hydro_table()
 
     call set_wind_state_from_lower_boundary()
 
@@ -1359,7 +2297,7 @@ contains
 
     call interpolate_hydro_block( &
          ixI^L, ixO^L, x, &
-         rho, vphi, P, cs2)
+         rho, vphi, P)
 
     r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
     wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
@@ -1371,13 +2309,14 @@ contains
 
     ! cylindrical_3D vector order for this setup: (vR,vz,vphi).
     w(ixO^S,mom(1)) = 0.0d0
-    w(ixO^S,mom(2)) = wind(ixI^S)
+    w(ixO^S,mom(2)) = wind(ixO^S)
     w(ixO^S,mom(3)) = vphi(ixO^S)
 
     ! Use the pressure stored in the coupled hydrostatic table.
     w(ixO^S,p_) = P(ixO^S)
 
     call hd_to_conserved(ixI^L, ixO^L, w, x)
+    print *, "End of grid setup"
   end subroutine initonegrid_usr
 
   subroutine set_wind_state_from_lower_boundary()
