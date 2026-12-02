@@ -214,10 +214,10 @@ contains
        local(1) = local(1) + sum(q(ixM^T))
        local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
        local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
-       local(4) = local(4) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
+       local(4) = local(4) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(3))/rho(ixM^T))
        local(5) = local(5) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 1))
        local(6) = local(6) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
-       local(7) = local(7) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
+       local(7) = local(7) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 3))
     end do
     call MPI_ALLREDUCE(local, sums, 7, MPI_DOUBLE_PRECISION, MPI_SUM, icomm, ierr)
   end subroutine cloud_moments
