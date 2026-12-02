@@ -38,7 +38,7 @@
 
  &meshlist
    refine_criterion = 3           !Lohner error estimator
-   refine_max_level = 3           !1:8, 2:16 3:32 cells per R (paper uses 2)
+   refine_max_level = 4           !1:8, 2:16 3:32 cells per R (paper uses 2)
    w_refine_weight(1) = 0.5d0     !refine on density...
    w_refine_weight(5) = 0.5d0     !... and on the tracer
    block_nx1 = 16                   !16 x 16 cells per block
