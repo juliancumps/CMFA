@@ -55,8 +55,8 @@
  &meshlist
    refine_criterion   = 3           ! Lohner error estimator
    refine_max_level   = 3           ! 3 levels: 8, 16, 32 cells per R
-   w_refine_weight(1) = 0.5d0       ! refine on density ...
-   w_refine_weight(5) = 0.5d0       ! ... and on the tracer
+   w_refine_weight(1) = 1.0d0       ! refine on density ...
+   w_refine_weight(5) = 0.0d0       ! ... and on the tracer
    block_nx1          = 30
    block_nx2          = 30
    block_nx3	      = 8
@@ -76,7 +76,8 @@
  /
 
  &hd_list
-   hd_n_tracer = 1  !One passive tracer for bubble material
+   hd_n_tracer = 3  !One passive tracer for bubble material
+   hd_gravity = .true.
  /
 
  &eos_list
@@ -84,7 +85,7 @@
  /
 
  &usr_list
-   v_rel = 4.0d7                           !Velocity in cm/s
+   v_rel = 4.0d2                           !Velocity in km/s
    wind_everywhere = .true.                !Wind fills the box at t = 0 (Same as the paper)
    track_frame = .true.                    !toggle for frame tracking (keeps the bubble near z = 0 on the grid)
 
@@ -106,6 +107,7 @@
    usr_unit_length        = 3.0856775814913673d21 !kpc
    usr_unit_mass = 1.988416d33 !solar mass
    usr_unit_temperature   = 1.0d0
+   usr_unit_pressure = 1.0d-24
 
    ! Gravity parameters, in the kpc and solar masses
    r_s    = 1.7666666666666667d1

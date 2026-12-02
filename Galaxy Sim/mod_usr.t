@@ -75,6 +75,7 @@ module mod_galaxy_lookup
   double precision, allocatable, public :: rho_tab(:,:)
   double precision, allocatable, public :: vphi_tab(:,:)
   double precision, allocatable, public :: P_tab(:,:)
+  integer, allocatable, public :: trace_tab(:,:)
 
   public :: create_all_lookup_tables
   public :: thermo_grid_matches
@@ -596,6 +597,7 @@ contains
     double precision, allocatable :: rho(:,:)
     double precision, allocatable :: vphi(:,:)
     double precision, allocatable :: P(:,:)
+    integer, allocatable :: trace(:,:)
 
     if (mype /= 0) return
 
@@ -754,7 +756,7 @@ contains
     midplane_index = minloc(abs(Z), dim=1)
 
     allocate(logP_midplane(nr), logP(nr,nz))
-    allocate(rho(nr,nz), vphi(nr,nz), P(nr,nz))
+    allocate(rho(nr,nz), vphi(nr,nz), P(nr,nz), trace(nr,nz))
 
     logP_midplane(reference_R_index) = &
          log(rho00*cs2(reference_R_index,midplane_index))
@@ -816,13 +818,20 @@ contains
     do j = 1, nz
       do i = 1, nr
         vphi(i,j) = sqrt(max(0.0d0, R(i)*K(i,j)))
+        if (T(i,j) < 3.0d0 * T_ISM) then
+          trace(i,j) = 1 !ISM
+        else if (T(i,j) < T_ICM / 3.0d0) then
+          trace(i,j) = 2 !CGM
+        else
+          trace(i,j) = 3 !ICM
+        end if
       end do
     end do
 
-    call write_hydro_table(hydro_file, R, Z, rho, vphi, P)
+    call write_hydro_table(hydro_file, R, Z, rho, vphi, P, trace)
 
     deallocate(T, cs2, dTinv_dR, dTinv_dz, dphi_dR, dphi_dz)
-    deallocate(integrand, K, logP_midplane, logP, rho, vphi, P)
+    deallocate(integrand, K, logP_midplane, logP, rho, vphi, P, trace)
   end subroutine create_all_lookup_tables
 
   !============================================================================
@@ -869,10 +878,11 @@ contains
     close(unit)
   end subroutine write_J_table
 
-  subroutine write_hydro_table(filename, R, Z, rho, vphi, P)
+  subroutine write_hydro_table(filename, R, Z, rho, vphi, P, trace)
     character(len=*), intent(in) :: filename
     double precision, intent(in) :: R(:), Z(:)
     double precision, intent(in) :: rho(:,:), vphi(:,:), P(:,:)
+    integer, intent(in) :: trace(:,:)
 
     integer :: unit, ios
 
@@ -885,7 +895,7 @@ contains
 
     write(unit) hydro_magic, table_version, size(R), size(Z)
     write(unit) R, Z
-    write(unit) rho, vphi, P
+    write(unit) rho, vphi, P, trace
     close(unit)
   end subroutine write_hydro_table
 
@@ -1020,8 +1030,8 @@ contains
     read(unit) R, Z
     call replace_axes(R, Z)
 
-    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz))
-    read(unit, iostat=ios) rho_tab, vphi_tab, P_tab
+    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz), trace_tab(nr, nz))
+    read(unit, iostat=ios) rho_tab, vphi_tab, P_tab, trace_tab
     close(unit)
 
     if (ios /= 0) call mpistop('truncated table: '//trim(filename))
@@ -1037,7 +1047,7 @@ contains
     allocate(dTinv_dR_tab(nr,nz), dTinv_dz_tab(nr,nz))
     allocate(dphi_dR_tab(nr,nz), dphi_dz_tab(nr,nz))
     allocate(J_tab(nr,nz))
-    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz))
+    allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz), trace_tab(nr, nz))
   end subroutine allocate_lookup_storage
 
   subroutine allocate_hydro_lookup_storage(nr, nz)
@@ -1050,6 +1060,7 @@ contains
     allocate(rho_tab(nr,nz))
     allocate(vphi_tab(nr,nz))
     allocate(P_tab(nr,nz))
+    allocate(trace_tab(nr, nz))
   end subroutine allocate_hydro_lookup_storage
 
   subroutine validate_loaded_tables()
@@ -1085,6 +1096,10 @@ contains
 
     if (.not. allocated(P_tab)) then
       call mpistop('validate_hydro_table: P_tab is not allocated')
+    end if
+
+    if (.not. allocated(trace_tab)) then
+      call mpistop('validate_hydro_table: trace_tab is not allocated')
     end if
 
     ! Dimensions
@@ -1207,7 +1222,17 @@ contains
              weight_R       *weight_Z       *field(i+1,j+1)
   end function bilinear_interpolate
 
-  subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P)
+  integer function trace_interpolate(R, Z, trace) result(value)
+    double precision, intent(in) :: R, Z
+    integer, intent(in) :: trace(:,:)
+
+    integer :: i, j
+    i = bracket_index(Rgrid, R)
+    j = bracket_index(Zgrid, Z)
+    value = max(trace(i,j), trace(i+1,j), trace(i,j+1), trace(i+1,j+1))
+  end function trace_interpolate
+
+  subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P, trace)
     integer, intent(in) :: ixI^L, ixO^L
 
     double precision, intent(in) :: x(ixI^S,1:ndim)
@@ -1216,6 +1241,7 @@ contains
     double precision, intent(out) :: vphi(ixI^S)
     double precision, intent(out) :: P(ixI^S)
     ! double precision, intent(out) :: cs2(ixI^S)
+    integer, intent(out) :: trace(ixI^S)
 
     integer :: ix1, ix2, ix3
     double precision :: R_cgs, Z_cgs
@@ -1233,6 +1259,7 @@ contains
                bilinear_interpolate(R_cgs, Z_cgs, vphi_tab)
           P(ix1,ix2,ix3) = &
                bilinear_interpolate(R_cgs, Z_cgs, P_tab)
+          trace(ix1, ix2, ix3) = trace_interpolate(R_cgs, Z_cgs, trace_tab)
           ! cs2(ix1,ix2,ix3) = &
           !      bilinear_interpolate(R_cgs, Z_cgs, cs2_tab)
         end do
@@ -1282,6 +1309,7 @@ module mod_usr
   double precision :: usr_unit_length        = 1.0d0  ! cm
   double precision :: usr_unit_mass = 1.0d0  ! g
   double precision :: usr_unit_temperature   = 1.0d0  ! K
+  double precision :: usr_unit_pressure   = 1.0d0 
 
   logical :: tables_loaded = .false.
 
@@ -1294,7 +1322,7 @@ module mod_usr
   integer :: inlet_switches = 0
 
   ! user parameters (read from &usr_list) 
-  double precision :: v_rel = 0.8d0   ! wind speed / wind sound speed
+  double precision :: v_rel = 0.8d0   ! wind speed
   logical :: wind_everywhere = .true. ! .true. : wind fills the box at t=0 (as in the paper)
 
   ! Wind reference state in AMRVAC code units.
@@ -1320,7 +1348,7 @@ contains
          R_table_spacing, Z_table_spacing, &
          R_table_stretch, Z_table_stretch, &
          hydro_reference_R_index, &
-         usr_unit_length, usr_unit_mass, usr_unit_temperature, &
+         usr_unit_length, usr_unit_mass, usr_unit_temperature, usr_unit_pressure, &
          r_s, G, M_vir, m_star, fc, d_halo, a_star, b_star, &
          T_CGM, T_ICM, T_ISM, &
          r0_CGM, R0_ISM, sigma_R_ISM, sigma_r_CGM, &
@@ -1344,6 +1372,7 @@ contains
     unit_length        = usr_unit_length
     unit_density       = usr_unit_mass / usr_unit_length**3
     unit_temperature   = usr_unit_temperature
+    unit_pressure      = usr_unit_pressure
 
     if (mype == 0) then
       write(*,'(a)') 'Units immediately before hd_activate:'
@@ -1395,25 +1424,41 @@ contains
     if (rho00 <= 0.0d0) call mpistop('rho00 must be positive')
   end subroutine validate_user_parameters
 
+ !Special z boundaries. The relative wind (v_w - frame_vz) enters at the lower z face if it is >= 0, and at the upper z face if it is < 0.
+  !The other z face is an outflow: it copies the nearest interior row, which is the same as 'cont'. With track_frame = .false., frame_vy = 0.
   subroutine specialbound_usr(qdt, qt, ixI^L, ixO^L, iB, w, x)
     use mod_global_parameters
-    integer, intent(in)             :: ixI^L, ixO^L, iB
-    double precision, intent(in)    :: qdt, qt, x(ixI^S, 1:ndim)
+    integer, intent(in) :: ixI^L, ixO^L, iB
+    double precision, intent(in) :: qdt, qt, x(ixI^S, 1:ndim)
     double precision, intent(inout) :: w(ixI^S, 1:nw)
+    integer :: iy, iy_in
+    logical :: is_inlet
 
-    select case (iB)
-      case (3)
-        w(ixO^S, rho_)   = rho_w
-        w(ixO^S, mom(1)) = 0.0d0
-        w(ixO^S, mom(3)) = 0.0d0
-        w(ixO^S, mom(2)) = v_w - frame_vz
-        w(ixO^S, p_)     = p_w
-        if (hd_n_tracer > 0) w(ixO^S, tracer(1)) = 0.0d0
-        call hd_to_conserved(ixI^L, ixO^L, w, x)
-      case default
-        call mpistop('specialbound_usr: only the lower z boundary is special')
-    end select
- end subroutine specialbound_usr
+    if (iB /= 3 .and. iB /= 4)&
+       call mpistop('specialbound_usr: only the z boundaries are special')
+
+    is_inlet = (iB == 3 .and. v_rel - frame_vz >= 0.0d0) .or. &
+               (iB == 4 .and. v_rel - frame_vz <  0.0d0)
+
+    if (is_inlet) then
+       w(ixO^S, rho_) = rho_w
+       w(ixO^S, mom(1)) = 0.0d0
+       w(ixO^S, mom(2)) = v_rel - frame_vz
+       w(ixO^S, mom(3)) = 0.0d0   !now for 3d. inflow has v_phi = 0
+       w(ixO^S, p_) = p_w
+       if (hd_n_tracer >= 3) then 
+        w(ixO^S, tracer(1)) = 0.0d0
+        w(ixO^S, tracer(2)) = 0.0d0
+        w(ixO^S, tracer(3)) = 1.0d0
+       call eos%to_conserved(ixI^L, ixO^L, w, x)
+      end if
+    else
+       iy_in = merge(ixOmax2+1, ixOmin2-1, iB == 3)
+       do iy = ixOmin2, ixOmax2
+          w(ixOmin1:ixOmax1, iy, ixOmin3:ixOmax3, 1:nw) = w(ixOmin1:ixOmax1, iy_in, ixOmin3:ixOmax3, 1:nw)   !for 3d now. added phi index range ixOmin3:ixOmax3
+       end do
+    end if
+  end subroutine specialbound_usr
 
   !Extra output variables for ParaView:
   !T = p / rho (temperature in code units)
@@ -1458,9 +1503,9 @@ contains
 
   subroutine cloud_moments(sums)
     use mod_global_parameters
-    double precision, intent(out) :: sums(7)
+    double precision, intent(out) :: sums(5)
     integer :: iigrid, igrid, ierr
-    double precision :: local(7)
+    double precision :: local(5)
     double precision :: q(ixG^T), rho(ixG^T)
 
     local = 0.0d0
@@ -1468,20 +1513,17 @@ contains
        igrid = igrids(iigrid)
        rho(ixM^T) = ps(igrid)%w(ixM^T, rho_)
        ! Weight = clipped tracer * cell volume. Do not clip the evolved tracer.
-       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(1))) * ps(igrid)%dvolume(ixM^T)
+       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(3))) * ps(igrid)%dvolume(ixM^T)
        local(1) = local(1) + sum(q(ixM^T))
        local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
        local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
-       local(4) = local(4) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
-       local(5) = local(5) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 1))
-       local(6) = local(6) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
-       local(7) = local(7) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
+       local(4) = local(4) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 1))
+       local(5) = local(5) + sum(q(ixM^T)*ps(igrid)%x(ixM^T, 2))
     end do
-    call MPI_ALLREDUCE(local, sums, 7, MPI_DOUBLE_PRECISION, MPI_SUM, icomm, ierr)
+    call MPI_ALLREDUCE(local, sums, 5, MPI_DOUBLE_PRECISION, MPI_SUM, icomm, ierr)
   end subroutine cloud_moments
 
-  !ss
-  !Runs after each full time step. Boosts all gas (ghost cells included) by -dv in z, so the mean cloud velocity in the grid frame becomes 0.
+!Runs after each full time step. Boosts all gas (ghost cells included) by -dv in z, so the mean cloud velocity in the grid frame becomes 0.
   !The density, tracer and thermal pressure do not change.
 
   subroutine follow_cloud(iit, qt)
@@ -1490,7 +1532,7 @@ contains
     integer, intent(in) :: iit
     double precision, intent(in) :: qt
     integer :: iigrid, igrid
-    double precision :: sums(7), dv, target_vz
+    double precision :: sums(5), dv, target_vz
 
     !The step that just ended used the old frame velocity.
     frame_z = frame_z + frame_vz*dt
@@ -1525,25 +1567,25 @@ contains
 !Writes one row each dtsave_custom to history.csv
   subroutine cloud_history()
     use mod_global_parameters
-    double precision       :: sums(7), mean(6)
+    double precision       :: sums(5), mean(4)
     character(len=std_len) :: filename
     logical, save          :: first_call = .true.
 
     call cloud_moments(sums)
     mean = 0.0d0
-    if (sums(1) > smalldouble) mean = sums(2:7)/sums(1)
+    if (sums(1) > smalldouble) mean = sums(2:5)/sums(1)
 
     if (mype == 0) then
        filename = trim(base_filename)//'history.csv'
        if (first_call) then
           open(unitanalysis, file=trim(filename), status='replace')
-          write(unitanalysis,'(a)') 'time,cloud_weight,vr_grid,vz_grid,vphi_grid,r_grid,z_grid,phi_grid,'// &
-               'frame_vz,frame_z,vz_lab,z_lab,inlet_switches'
+          write(unitanalysis,'(a)') 'time,cloud_weight,vx_grid,vy_grid,x_grid,y_grid,'// &
+               'frame_vz,frame_z,vy_lab,y_lab,inlet_switches'
        else
           open(unitanalysis, file=trim(filename), status='old', position='append')
        end if
        write(unitanalysis,'(es24.16,10(",",es24.16))') global_time, sums(1), mean, &
-            frame_vz, frame_z, mean(2) + frame_vz, mean(5) + frame_z, dble(inlet_switches)
+            frame_vz, frame_z, mean(2) + frame_vz, mean(4) + frame_z, dble(inlet_switches)
        close(unitanalysis)
     end if
     first_call = .false.
@@ -1556,17 +1598,43 @@ contains
     double precision, intent(out)   :: gravity_field(ixI^S,ndim)
 
     double precision                ::dphi_R(ixI^S), dphi_z(ixI^S)
+    double precision :: dPhi_dR_MN(ixI^S), dPhi_dR_DM(ixI^S)
+    double precision :: factorMN, dist2_R(ixI^S), dist1_R(ixI^S), factorDM, radDist2_R(ixI^S), term1_R(ixI^S), term2_R(ixI^S)
 
-   dphi_R(ixI^S) = G * M_star * x(ixI^S,1) / (x(ixI^S,1)**2 + a_star**2*(b_star**2 + x(ixI^S,2)**2))**(3.0d0/2.0d0) + &
-              G * M_vir * x(ixI^S,1) * log(1.0d0 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2) / r_s) / (fc * (x(ixI^S,1) &
-              **2 + d_halo**2 + x(ixI^S,2)**2)**(3.0d0/2.0d0)) - G * M_vir * x(ixI^S,1) / (fc*r_s*(1 &
-              + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)/r_s) * (x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2))
+    double precision :: dPhi_dz_MN(ixI^S), dPhi_dz_DM(ixI^S)
+    double precision :: dist2_z(ixI^S), dist1_z(ixI^S), radDist2_z(ixI^S), term1_z(ixI^S), term2_z(ixI^S)
+
+    factorMN = M_star * G
+    factorDM = G * M_vir / (fc * r_s)
+
+    !dR
+    dist2_R(ixI^S) = x(ixI^S,2)**2.0d0 + b_star**2.0d0
+    dist1_R(ixI^S) = x(ixI^S,1)**2.0d0 + (a_star + sqrt(dist2_R(ixI^S)))**2.0d0
+    dPhi_dR_MN(ixI^S) = x(ixI^S,1) / dist1_R(ixI^S)**(1.5d0)
+    dPhi_dR_MN(ixI^S) = dPhi_dR_MN(ixI^S) * factorMN
+
+    radDist2_R(ixI^S) = x(ixI^S,1)**2.0d0 + x(ixI^S,2)**2.0d0 + d_halo**2.0d0
+    term1_R(ixI^S) = r_s * log(1.0d0 + sqrt(radDist2_R(ixI^S)) / r_s) / radDist2_R(ixI^S)**(1.5d0)
+    term2_R(ixI^S) = 1.0d0 / (radDist2_R(ixI^S) * (1.0d0 + sqrt(radDist2_R(ixI^S)) / r_s))
+    dPhi_dR_DM(ixI^S) = x(ixI^S,1) * (term1_R(ixI^S) - term2_R(ixI^S))
+    dPhi_dR_DM(ixI^S) = dPhi_dR_DM(ixI^S) * factorDM
+
+    !dz
+    dist2_z(ixI^S) = x(ixI^S,2)**2.0d0 + b_star**2.0d0
+    dist1_z(ixI^S) = x(ixI^S,1)**2.0d0 + (a_star + sqrt(dist2_z(ixI^S)))**2.0d0
+    dPhi_dz_MN(ixI^S) = x(ixI^S,2) * (a_star + sqrt(dist2_z(ixI^S)))
+    dPhi_dz_MN(ixI^S) = dPhi_dz_MN(ixI^S) / (dist1_z(ixI^S)**(1.5d0) * sqrt(dist2_z(ixI^S)))
+    dPhi_dz_MN(ixI^S) = dPhi_dz_MN(ixI^S) * factorMN
+
+    radDist2_z(ixI^S) = x(ixI^S,1)**2.0d0 + x(ixI^S,2)**2.0d0 + d_halo**2.0d0
+    term1_z(ixI^S) = r_s * log(1.0d0 + sqrt(radDist2_z(ixI^S)) / r_s) / radDist2_z(ixI^S)**(1.5d0)
+    term2_z(ixI^S) = 1.0d0 / (radDist2_z(ixI^S) * (1.0d0 + sqrt(radDist2_z(ixI^S)) / r_s))
+    dPhi_dz_DM(ixI^S) = x(ixI^S,2) * (term1_z(ixI^S) - term2_z(ixI^S))
+    dPhi_dz_DM(ixI^S) = dPhi_dz_DM(ixI^S) * factorDM
+
+    dphi_R(ixI^S) = dPhi_dR_DM(ixI^S) + dPhi_dR_MN(ixI^S)
    
-   dphi_z(ixI^S) = G * M_star * a_star**2 * x(ixI^S,2) / (x(ixI^S,1)**2 + a_star**2 * (b_star**2 + x(ixI^S,2)**2))**(3.0d0 &
-               /2.0d0) + G * M_vir * x(ixI^S,2) * log(1.0d0 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2) / r_s &
-               )/(fc * (x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)**(3.0d0/2.0d0)) - G * M_vir * x(ixI^S,2) /(fc &
-                * r_s * (1 + sqrt(x(ixI^S,1)**2 + d_halo**2 + x(ixI^S,2)**2)/r_s) * (x(ixI^S,1)**2 + d_halo**2 &
-               + x(ixI^S,2)**2))
+    dphi_z(ixI^S) = dPhi_dz_DM(ixI^S) + dPhi_dz_MN(ixI^S)
 
     gravity_field(ixI^S,1) = -dphi_R(ixI^S)
     gravity_field(ixI^S,2) = -dphi_z(ixI^S)
@@ -2178,6 +2246,7 @@ contains
     G = G * unit_mass * unit_time**2 / unit_length**3
     k_B = k_B * unit_temperature * unit_time**2 / (unit_length**2 * unit_mass) 
     mp = mp / unit_mass
+    v_rel = v_rel * 1.0d5 / unit_velocity
 
     if (tables_loaded) return
 
@@ -2204,7 +2273,7 @@ contains
 
     table_size = nr*nz
 
-    if (mype /= 0) call allocate_lookup_storage(nr, nz)
+    if (mype /= 0) call allocate_hydro_lookup_storage(nr, nz)
 
     call broadcast_double_array(Rgrid, nr, 'Rgrid')
     call broadcast_double_array(Zgrid, nz, 'Zgrid')
@@ -2218,6 +2287,7 @@ contains
     call broadcast_double_array(rho_tab, table_size, 'rho_tab')
     call broadcast_double_array(vphi_tab, table_size, 'vphi_tab')
     call broadcast_double_array(P_tab, table_size, 'P_tab')
+    call broadcast_integer_array(trace_tab, table_size, 'trace')
 
     call validate_hydro_table()
 
@@ -2248,6 +2318,25 @@ contains
       call mpistop('failed to broadcast '//trim(label))
     end if
   end subroutine broadcast_double_array
+
+  subroutine broadcast_integer_array(array, count, label)
+    use mpi
+
+    integer, intent(inout) :: array(*)
+    integer, intent(in) :: count
+
+    character(len=*), intent(in) :: label
+
+    integer :: ierrmpi
+
+    call MPI_BCAST( &
+        array, count, MPI_INTEGER, 0, icomm, ierrmpi)
+
+    if (ierrmpi /= MPI_SUCCESS) then
+      call mpistop( &
+          'failed to broadcast '//trim(label))
+    end if
+  end subroutine broadcast_integer_array
 
   !============================================================================
   ! Per-block initial condition
@@ -2288,6 +2377,7 @@ contains
     double precision :: P(ixI^S)
     double precision :: cs2(ixI^S)
     double precision :: r(ixI^S), wind(ixI^S)
+    integer :: trace(ixI^S)
 
     if (.not. tables_loaded) then
       call mpistop('initonegrid_usr: lookup tables have not been loaded')
@@ -2297,7 +2387,7 @@ contains
 
     call interpolate_hydro_block( &
          ixI^L, ixO^L, x, &
-         rho, vphi, P)
+         rho, vphi, P, trace)
 
     r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
     wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
@@ -2314,6 +2404,18 @@ contains
 
     ! Use the pressure stored in the coupled hydrostatic table.
     w(ixO^S,p_) = P(ixO^S)
+
+    w(ixO^S, tracer(1)) = 0.0d0
+    w(ixO^S, tracer(2)) = 0.0d0
+    w(ixO^S, tracer(3)) = 0.0d0
+
+    where (trace(ixO^S) == 1)
+      w(ixO^S, tracer(1)) = 1.0d0
+    elsewhere (trace(ixO^S) == 2)
+      w(ixO^S, tracer(2)) = 1.0d0
+    elsewhere (trace(ixO^S) == 3)
+      w(ixO^S, tracer(3)) = 1.0d0
+    end where
 
     call hd_to_conserved(ixI^L, ixO^L, w, x)
     print *, "End of grid setup"
@@ -2353,6 +2455,11 @@ contains
           'set_wind_state_from_lower_boundary: P_tab is not allocated')
     end if
 
+    if (.not. allocated(trace_tab)) then
+      call mpistop( &
+          'set_wind_state_from_lower_boundary: trace_tab is not allocated')
+    end if
+
     if (boundary_R_index < 1 .or. &
         boundary_R_index > size(Rgrid)) then
       call mpistop( &
@@ -2377,7 +2484,7 @@ contains
     rho_w = rho_w_cgs
     p_w   = p_w_cgs
 
-    ! v_rel is assumed to already be expressed in AMRVAC code units.
+    ! v_rel is assumed to already be expressed in AMRVAC code units here.
     v_w = v_rel
 
     if (mype == 0) then
