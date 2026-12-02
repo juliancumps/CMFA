@@ -1,0 +1,140 @@
+
+!cloud_wind_3D_frametrack : BUBBLE DRAG case (chi = 0.1, Mach 0.8)
+
+!Geometry: 3D axisymmetric. x1 = r, x2 = z (wind direction), x3 = phi 
+
+!The bubble is a sphere on the axis. To wiex properly in ParaView, reflect over axis, set Plane = X Min and apply to mirror how its done in Fig. 10 of the Ghosh paper.
+
+!Run command: mpirun -np 4 ./amrvac -i amrvac.par
+
+!Units: length = blob radius R, density = wind density, velocity = wind   sound speed. Time unit = R / c_s.
+
+!Time scales for chi = 0.1, Mach 0.8 (v_wind = 0.8): t_cc = sqrt(1/chi) R / v_wind ~ 3.95  |||  t_drag ~ 0.45 R / v_wind ~ 0.56
+
+!Mimicing initial conditions giv en in (Ghosh et al. 2024, Sect. 4.2.2) 
+!Simulation should show the bubble splitting up, but not mixing away
+
+!Frame tracking (track_frame = .true.) keeps the bubble near z = 0 on the grid. Lab-frame values: v2_lab, y_lab (.vtu) and also written in the history.csv file.
+
+ &filelist
+   base_filename = 'output/test'   !
+   autoconvert = .true.                       !write .vtu files for ParaView
+   convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values
+   saveprim = .true.                          !Write rho, v1 (= v_r), v2 (= v_z), p (not momentum or energy)
+   nwauxio = 5                                !Extra variables: T, rhotr, logrho, v2_lab, z_lab
+ /
+
+&savelist
+   itsave(1,1)   = 0               ! log file at step 0
+   itsave(1,2)   = 0               ! data file at step 0
+   dtsave_log    = 1.d-3           ! log every 0.1 time units
+   dtsave_dat    = 1.d-1           ! snapshot every 0.5 time units
+ /
+
+ &stoplist
+   time_max = 0.1d-2        !was 90.0d0       !Around 23 t_cc...the bubble moves about 70 R in the lab frame, but stays near y = 0 on the grid
+ /
+
+ &methodlist
+   time_stepper = 'threestep'            !3-stage time stepper...
+   time_integrator = 'ssprk3'          !... SSP Runge-Kutta 3 (RK2 is what the paper uses)
+   flux_scheme = 20*'hllc'             !HLLC approximate Riemann solver (same as the paper)
+   limiter = 20*'vanleer'              !slope limiter (TVD) (the paper does not state which limiter it uses)
+ /
+
+&boundlist
+   ! 4 values = rho, m1, m2, e (the tracer needs no boundary type)
+   typeboundary_min1 = 5*'pole'     ! left  x : zero gradient (open)
+   typeboundary_max1 = 5*'cont'     ! right x : zero gradient (open)
+   typeboundary_min2 = 5*'special'     ! left  x : zero gradient (open)
+   typeboundary_max2 = 5*'cont'     ! right x : zero gradient (open)
+   typeboundary_min3 = 5*'periodic'  ! lower y : fixed wind inflow (mod_usr.t)
+   typeboundary_max3 = 5*'periodic'     ! upper y : zero gradient (outflow)
+ /
+
+ &meshlist
+   refine_criterion   = 3           ! Lohner error estimator
+   refine_max_level   = 3           ! 3 levels: 8, 16, 32 cells per R
+   w_refine_weight(1) = 1.0d0       ! refine on density ...
+   w_refine_weight(5) = 0.0d0       ! ... and on the tracer
+   block_nx1          = 30
+   block_nx2          = 30
+   block_nx3	      = 8
+   domain_nx1         = 60       ! level 1: 80 x 320 cells
+   domain_nx2         = 60
+   domain_nx3	      = 16
+   xprobmin1          = 0.0d0      ! box: 10 R wide ...
+   xprobmax1          = 2.4d2
+   xprobmin2          = -2.4d2      ! ... and 40 R long (wind along +y)
+   xprobmax2          = 2.4d2
+   xprobmin3          = 0d0     
+   xprobmax3          = 1d0 ! 1 == pi
+ /
+ &paramlist
+   courantpar = 0.3d0     !CFL number 0.3 (same as the paper)
+   slowsteps = 10       !smaller time steps in the first 10 steps
+ /
+
+ &hd_list
+   hd_n_tracer = 3  !One passive tracer for bubble material
+   hd_gravity = .true.
+ /
+
+ &eos_list
+   gamma = 1.666666667d0 !Adiabatic, monatomic gas
+ /
+
+ &usr_list
+   v_rel = 4.0d2                           !Velocity in km/s
+   wind_everywhere = .true.                !Wind fills the box at t = 0 (Same as the paper)
+   track_frame = .true.                    !toggle for frame tracking (keeps the bubble near z = 0 on the grid)
+
+   thermo_table_file = 'thermo_table.bin'
+   J_table_file      = 'J_table.bin'
+   hydro_table_file  = 'hydro_table.bin'
+
+   table_nR = 2461
+   table_nZ = 1921
+
+   R_table_spacing = 'paper'
+   Z_table_spacing = 'paper'
+   R_table_stretch = 3.0d0
+   Z_table_stretch = 3.0d0
+
+   hydro_reference_R_index = 1
+
+   ! AMRVAC normalization units in CGS
+   usr_unit_length        = 3.0856775814913673d21 !kpc
+   usr_unit_mass = 1.988416d33 !solar mass
+   usr_unit_temperature   = 1.0d0
+   usr_unit_pressure = 1.0d-24
+
+   ! Gravity parameters, in the kpc and solar masses
+   r_s    = 1.7666666666666667d1
+   M_vir  = 1.0d12
+   m_star = 3.98d10
+   fc     = 1.6418724343846136d0
+   d_halo = 6.0d0
+   a_star = 4.0d0
+   b_star = 0.2d0
+   G      = 6.67430d-8 !in cgs
+ 
+   ! Temperature parameters
+   T_CGM = 2.0d6
+   T_ICM = 1.0d7
+   T_ISM = 1.0d4
+ 
+   ! Scale parameters, in kpc
+   r0_CGM      = 1.908d2
+   R0_ISM      = 2.5d1
+   sigma_R_ISM = 1.0d0
+   sigma_r_CGM = 1.0d1
+   z0_ISM      = 0.2d0
+   sigma_z_ISM = 5.0d-2
+ 
+   mu    = 0.6d0
+   rho00 = 1.18623740641d9
+   ! Physical constants in CGS
+   k_B = 1.380649d-16
+   mp  = 1.67262192369d-24
+/
