@@ -1245,6 +1245,7 @@ contains
 
     integer :: ix1, ix2, ix3
     double precision :: R_cgs, Z_cgs
+    
 
     ! cylindrical_3D coordinate order for this setup: (R,z,phi).
     do ix3 = ixOmin3, ixOmax3
@@ -1513,7 +1514,7 @@ contains
        igrid = igrids(iigrid)
        rho(ixM^T) = ps(igrid)%w(ixM^T, rho_)
        ! Weight = clipped tracer * cell volume. Do not clip the evolved tracer.
-       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(3))) * ps(igrid)%dvolume(ixM^T)
+       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(2))) * ps(igrid)%dvolume(ixM^T)
        local(1) = local(1) + sum(q(ixM^T))
        local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
        local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
@@ -1638,7 +1639,7 @@ contains
 
     gravity_field(ixI^S,1) = -dphi_R(ixI^S)
     gravity_field(ixI^S,2) = -dphi_z(ixI^S)
-
+    gravity_field(ixI^S,3) = 0.0d0
   end subroutine gravity
 
   !============================================================================
@@ -2243,12 +2244,15 @@ contains
       write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
       write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
     end if
+
+    if (tables_loaded) return
     G = G * unit_mass * unit_time**2 / unit_length**3
     k_B = k_B * unit_temperature * unit_time**2 / (unit_length**2 * unit_mass) 
     mp = mp / unit_mass
     v_rel = v_rel * 1.0d5 / unit_velocity
-
-    if (tables_loaded) return
+    T_CGM = T_CGM / unit_temperature
+    T_ISM = T_ISM / unit_temperature
+    T_ICM = T_ICM / unit_temperature
 
     call ensure_lookup_files()
 
@@ -2367,6 +2371,7 @@ contains
   end subroutine assert_block_inside_lookup
 
   subroutine initonegrid_usr(ixI^L, ixO^L, w, x)
+    use, intrinsic :: ieee_arithmetic
     integer, intent(in) :: ixI^L, ixO^L
 
     double precision, intent(in)    :: x(ixI^S,1:ndim)
@@ -2388,6 +2393,19 @@ contains
     call interpolate_hydro_block( &
          ixI^L, ixO^L, x, &
          rho, vphi, P, trace)
+
+
+    if (.not. all(ieee_is_finite(rho(ixO^S)))) then
+      call mpistop("NaN rho after interpolation")
+    end if
+
+    if (.not. all(ieee_is_finite(P(ixO^S)))) then
+      call mpistop("NaN P after interpolation")
+    end if
+
+    if (.not. all(ieee_is_finite(vphi(ixO^S)))) then
+      call mpistop("NaN vphi after interpolation")
+    end if
 
     r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
     wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
