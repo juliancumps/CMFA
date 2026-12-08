@@ -1,74 +1,61 @@
 
-!cloud_wind_3D_frametrack : BUBBLE DRAG case (chi = 0.1, Mach 0.8)
-
-!Geometry: 3D axisymmetric. x1 = r, x2 = z (wind direction), x3 = phi 
-
-!The bubble is a sphere on the axis. To wiex properly in ParaView, reflect over axis, set Plane = X Min and apply to mirror how its done in Fig. 10 of the Ghosh paper.
-
-!Run command: mpirun -np 4 ./amrvac -i amrvac.par
-
-!Units: length = blob radius R, density = wind density, velocity = wind   sound speed. Time unit = R / c_s.
-
-!Time scales for chi = 0.1, Mach 0.8 (v_wind = 0.8): t_cc = sqrt(1/chi) R / v_wind ~ 3.95  |||  t_drag ~ 0.45 R / v_wind ~ 0.56
-
-!Mimicing initial conditions giv en in (Ghosh et al. 2024, Sect. 4.2.2) 
-!Simulation should show the bubble splitting up, but not mixing away
-
-!Frame tracking (track_frame = .true.) keeps the bubble near z = 0 on the grid. Lab-frame values: v2_lab, y_lab (.vtu) and also written in the history.csv file.
+!Geometry: 3D cylindrical (cylindrical 3D, set in mod_usr.t) x1=R (cyldrical radius), x2=z (wind direction), x3=phi
+!Code units: lenth = 1 kpc, mass = 1 solar mass (m_sun), pressure = 1.0d-24 dyn cm^-2
+!This gives nit_velocity = 3.84d3 cm s^-1 and unit_time = 8.03d17 s (approx. 2.54d4 Myr).
 
  &filelist
-   base_filename = 'output/test'   !
-   autoconvert = .true.                       !write .vtu files for ParaView
+   base_filename = 'output/test'              !prefix for all the output files (.dat, .vtu, .log)
+   autoconvert = .true.                       !write .vtu files for ParaView at each .dat output
    convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values
-   saveprim = .true.                          !Write rho, v1 (= v_r), v2 (= v_z), p (not momentum or energy)
-   nwauxio = 5                                !Extra variables: T, rhotr, logrho, v2_lab, z_lab
+   saveprim = .true.                          !.vtu files contain primitive variables: rho, v1 (= v_R), v2 (= v_z), v3 (= v_phi), p, tracers.-- .dat files contain conserved variables.
+   nwauxio = 5                                !5 extra output variables: T, rhotr, logrho, v2_lab, z_lab
  /
 
 &savelist
-   itsave(1,1)   = 0               ! log file at step 0
-   itsave(1,2)   = 0               ! data file at step 0
-   dtsave_log    = 1.d-3           ! log every 0.1 time units
-   dtsave_dat    = 1.d-1           ! snapshot every 0.5 time units
+   itsave(1,1)   = 0               !write a log entry at step 0
+   itsave(1,2)   = 0               ! write a .dat file at step 0
+   dtsave_log    = 1.d-3           ! log every 1.0d-3 code time units (approx. 25 Myr)
+   dtsave_dat    = 1.d-1           ! snapshot every 0.1 code time units (approx. 2.5 Gyr)
  /
 
  &stoplist
-   time_max = 0.1d-2        !was 90.0d0       !Around 23 t_cc...the bubble moves about 70 R in the lab frame, but stays near y = 0 on the grid
- /
+   time_max = 0.1d-2          !End time: 1.0d-3 code time units (approx. 25 Myr)
 
  &methodlist
    time_stepper = 'threestep'            !3-stage time stepper...
-   time_integrator = 'ssprk3'          !... SSP Runge-Kutta 3 (RK2 is what the paper uses)
+   time_integrator = 'ssprk3'          !...SSP Runge-Kutta 3 (RK2 is what the paper uses)
    flux_scheme = 20*'hllc'             !HLLC approximate Riemann solver (same as the paper)
-   limiter = 20*'vanleer'              !slope limiter (TVD) (the paper does not state which limiter it uses)
+   limiter = 20*'vanleer'              !slope limiter VanLeer (the paper does not state which limiter it uses)
  /
 
 &boundlist
-   ! 4 values = rho, m1, m2, e (the tracer needs no boundary type)
-   typeboundary_min1 = 5*'pole'     ! left  x : zero gradient (open)
-   typeboundary_max1 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min2 = 5*'special'     ! left  x : zero gradient (open)
-   typeboundary_max2 = 5*'cont'     ! right x : zero gradient (open)
-   typeboundary_min3 = 5*'periodic'  ! lower y : fixed wind inflow (mod_usr.t)
-   typeboundary_max3 = 5*'periodic'     ! upper y : zero gradient (outflow)
+! 5 values per face: rho, m1 (m_R), m2 (m_z), m3 (m_phi), e.
+! The 3 tracers are not in this list. AMRVAC gives them the boundary type of rho.
+   typeboundary_min1 = 5*'pole'         !R = 0 (axis): pole boundary 
+   typeboundary_max1 = 5*'cont'         !R = R_max: zero gradient (outflow)
+   typeboundary_min2 = 5*'special'      !z = z_min (upwind face)
+   typeboundary_max2 = 5*'cont'         ! z = z_max (downwind face) zero gradient
+   typeboundary_min3 = 5*'periodic'     !phi = 0: periodic
+   typeboundary_max3 = 5*'periodic'     !phi = 2pi: periodic
  /
 
  &meshlist
    refine_criterion   = 3           ! Lohner error estimator
-   refine_max_level   = 3           ! 3 levels: 8, 16, 32 cells per R
-   w_refine_weight(1) = 1.0d0       ! refine on density ...
-   w_refine_weight(5) = 0.0d0       ! ... and on the tracer
-   block_nx1          = 30
-   block_nx2          = 30
-   block_nx3	      = 8
-   domain_nx1         = 60       ! level 1: 80 x 320 cells
-   domain_nx2         = 60
-   domain_nx3	      = 16
-   xprobmin1          = 0.0d0      ! box: 10 R wide ...
-   xprobmax1          = 2.4d2
-   xprobmin2          = -2.4d2      ! ... and 40 R long (wind along +y)
-   xprobmax2          = 2.4d2
-   xprobmin3          = 0d0     
-   xprobmax3          = 1d0 ! 1 == pi
+   refine_max_level   = 3           ! 3AMR levels...Cell size: level 1=4kpc(R)x8kpc(z) level3=1kpc(R)x2kpc(z)
+   w_refine_weight(1) = 1.0d0       ! refine on density only... the weights must sum to 1
+   w_refine_weight(5) = 0.0d0       
+   block_nx1          = 30          !cells per block in R
+   block_nx2          = 30          !cells per block in z
+   block_nx3	        = 8           !cells per block in phi
+   domain_nx1         = 60          ! level 1 cells in R: 60x60x16 cells
+   domain_nx2         = 60          !level 1 cells in z
+   domain_nx3	        = 16          !level 1 cells in phi: 2pi/16 per cell 
+   xprobmin1          = 0.0d0       !R_min = 0 kpc (axis)
+   xprobmax1          = 2.4d2       !R_max = 240 kpc
+   xprobmin2          = -2.4d2      !z_min = -240 kpc (wind enters here and flows in +z)
+   xprobmax2          = 2.4d2       !z_max = +240 kpc
+   xprobmin3          = 0d0         !phi_min = 0
+   xprobmax3          = 1d0         !phi_max = 1 x 2 pi (AMRVAC gives phi in units of 2 pi)
  /
  &paramlist
    courantpar = 0.3d0     !CFL number 0.3 (same as the paper)
@@ -76,38 +63,39 @@
  /
 
  &hd_list
-   hd_n_tracer = 3  !One passive tracer for bubble material
-   hd_gravity = .true.
+   hd_n_tracer = 3  !3 passive tracers: 1 = ISM, 2 = CGM, 3 = ICM (wind)
+                    ! initonegrid_usr sets them from the initial temperature
+   hd_gravity = .true. !add gravity source term (usr_gravity subroutine in mod_usr.t)
  /
 
  &eos_list
-   gamma = 1.666666667d0 !Adiabatic, monatomic gas
+   gamma = 1.666666667d0 !Ratio of specific heats 5/3 (ideal monatomic gas)
  /
 
  &usr_list
-   v_rel = 4.0d2                           !Velocity in km/s
-   wind_everywhere = .true.                !Wind fills the box at t = 0 (Same as the paper)
-   track_frame = .true.                    !toggle for frame tracking (keeps the bubble near z = 0 on the grid)
+   v_rel = 4.0d2                           !Wind speed of the ICM relative to the galaxy, in km/s. 
+   wind_everywhere = .true.                !UNUSED by mod_usr.t. initonegrid_usr puts the wind in the ICM (r > r0_CGM), like in the paper
+   track_frame = .true.                    !toggle for frame tracking... after each step, set the mass-weighted average v_z of the CGM gas (tracer2) to 0 on the grid
 
-   thermo_table_file = 'thermo_table.bin'
-   J_table_file      = 'J_table.bin'
-   hydro_table_file  = 'hydro_table.bin'
+   thermo_table_file = 'thermo_table.bin'     !Table of T, cs2, d(1/T)/dR, d(1/T)/dz, dPhi/dR, dPhi/dz
+   J_table_file      = 'J_table.bin'          !Table of v_phi^2/R (paper Eq. 6)
+   hydro_table_file  = 'hydro_table.bin'      !Table of rho, v_phi, p, phase tag. initonegrid_usr reads only this table
 
    table_nR = 2461
    table_nZ = 1921
 
-   R_table_spacing = 'paper'
-   Z_table_spacing = 'paper'
+   R_table_spacing = 'paper'              !R axis: uniform 0.1-30 kpc, geometric stretch 30-240 kpc
+   Z_table_spacing = 'paper'              !z axis: uniform -4 to +4 kpc, geometric stretch to +/-240 kpc
    R_table_stretch = 3.0d0
    Z_table_stretch = 3.0d0
 
    hydro_reference_R_index = 1
 
    ! AMRVAC normalization units in CGS
-   usr_unit_length        = 3.0856775814913673d21 !kpc
-   usr_unit_mass = 1.988416d33 !solar mass
-   usr_unit_temperature   = 1.0d0
-   usr_unit_pressure = 1.0d-24
+   usr_unit_length        = 3.0856775814913673d21     !kpc
+   usr_unit_mass = 1.988416d33                        !solar mass
+   usr_unit_temperature   = 1.0d0                     !1.0 = not set. hd_activate then calculates unit_temperature from unit_pressure and unit_density.
+   usr_unit_pressure = 1.0d-24                        !in dyn cm^-2
 
    ! Gravity parameters, in the kpc and solar masses
    r_s    = 1.7666666666666667d1
@@ -125,12 +113,12 @@
    T_ISM = 1.0d4
  
    ! Scale parameters, in kpc
-   r0_CGM      = 1.908d2
-   R0_ISM      = 2.5d1
-   sigma_R_ISM = 1.0d0
-   sigma_r_CGM = 1.0d1
-   z0_ISM      = 0.2d0
-   sigma_z_ISM = 5.0d-2
+   r0_CGM      = 1.908d2 !CGM-ICM transition radius
+   R0_ISM      = 2.5d1   !ISM-CGM transition in R (disc edge)
+   sigma_R_ISM = 1.0d0   !Width of the ISM-CGM transition in R
+   sigma_r_CGM = 1.0d1   !Width of the CGM-ICM transition in r
+   z0_ISM      = 0.2d0   !ISM-CGM transition in |z| (disk half thickness)
+   sigma_z_ISM = 5.0d-2  !Width of the ISM-CGM transition in |z|
  
    mu    = 0.6d0
    rho00 = 1.18623740641d9
