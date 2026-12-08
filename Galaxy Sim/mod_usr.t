@@ -1229,7 +1229,19 @@ contains
     integer :: i, j
     i = bracket_index(Rgrid, R)
     j = bracket_index(Zgrid, Z)
-    value = max(trace(i,j), trace(i+1,j), trace(i,j+1), trace(i+1,j+1))
+    if (abs(Rgrid(i) - R) <= abs(Rgrid(i+1) - R)) then 
+      if (abs(zgrid(j) - R) <= abs(zgrid(j+1) - R)) then
+        value = trace(i, j)
+      else 
+        value = trace(i, j+1)
+      end if
+    else
+      if (abs(zgrid(j) - R) <= abs(zgrid(j+1) - R)) then
+        value = trace(i+1, j)
+      else 
+        value = trace(i+1, j+1)
+      end if
+    end if
   end function trace_interpolate
 
   subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P, trace)
