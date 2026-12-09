@@ -1335,7 +1335,8 @@ module mod_usr
   integer :: inlet_switches = 0
 
   ! user parameters (read from &usr_list) 
-  double precision :: v_rel = 0.8d0   ! wind speed
+  double precision :: v_rel = 1.0d0   ! wind speed
+  double precision :: number_density_w = 1.0d0 ! wind number density
   logical :: wind_everywhere = .true. ! .true. : wind fills the box at t=0 (as in the paper)
 
   ! Wind reference state in AMRVAC code units.
@@ -1355,7 +1356,7 @@ contains
     integer :: n
 
     namelist /usr_list/ &
-         v_rel, wind_everywhere, track_frame, &
+         v_rel, number_density_w, wind_everywhere, track_frame, &
          thermo_table_file, J_table_file, hydro_table_file, &
          table_nR, table_nZ, &
          R_table_spacing, Z_table_spacing, &
@@ -1386,17 +1387,6 @@ contains
     unit_density       = usr_unit_mass / usr_unit_length**3
     unit_temperature   = usr_unit_temperature
     unit_pressure      = usr_unit_pressure
-
-    if (mype == 0) then
-      write(*,'(a)') 'Units immediately before hd_activate:'
-      write(*,'(a,es24.16)') '  unit_length      = ', unit_length
-      write(*,'(a,es24.16)') '  unit_density     = ', unit_density
-      write(*,'(a,es24.16)') '  unit_temperature = ', unit_temperature
-      write(*,'(a,es24.16)') '  unit_mass        = ', unit_mass
-      write(*,'(a,es24.16)') '  unit_time        = ', unit_time
-      write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
-      write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
-    end if
 
     usr_set_parameters     => initglobaldata_usr
     usr_init_one_grid      => initonegrid_usr
@@ -1526,7 +1516,7 @@ contains
        igrid = igrids(iigrid)
        rho(ixM^T) = ps(igrid)%w(ixM^T, rho_)
        ! Weight = clipped tracer * cell volume. Do not clip the evolved tracer.
-       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(2))) * ps(igrid)%dvolume(ixM^T)
+       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(1))) * ps(igrid)%dvolume(ixM^T)
        local(1) = local(1) + sum(q(ixM^T))
        local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
        local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
@@ -2262,6 +2252,7 @@ contains
     k_B = k_B * unit_temperature * unit_time**2 / (unit_length**2 * unit_mass) 
     mp = mp / unit_mass
     v_rel = v_rel * 1.0d5 / unit_velocity
+    rho_w = number_density_w * unit_length**3 * mu * mp
     T_CGM = T_CGM / unit_temperature
     T_ISM = T_ISM / unit_temperature
     T_ICM = T_ICM / unit_temperature
@@ -2420,12 +2411,14 @@ contains
     end if
 
     r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
-    wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
+    wind(ixI^S) = v_rel * 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
+    cs2(ixI^S) = P(ixI^S) / rho(ixI^S)
 
     ! Initialize all primitive slots, including tracers, deterministically.
     w(ixO^S,1:nw) = 0.0d0
 
-    w(ixO^S,rho_) = rho(ixO^S)
+    w(ixO^S,rho_) = rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM)) * rho_w
 
     ! cylindrical_3D vector order for this setup: (vR,vz,vphi).
     w(ixO^S,mom(1)) = 0.0d0
@@ -2433,30 +2426,31 @@ contains
     w(ixO^S,mom(3)) = vphi(ixO^S)
 
     ! Use the pressure stored in the coupled hydrostatic table.
-    w(ixO^S,p_) = P(ixO^S)
+    w(ixO^S,p_) = (rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM)) * rho_w)*cs2(ixO^S)
 
     w(ixO^S, tracer(1)) = 0.0d0
     w(ixO^S, tracer(2)) = 0.0d0
     w(ixO^S, tracer(3)) = 0.0d0
 
     where (trace(ixO^S) == 1)
-      w(ixO^S, tracer(1)) = 1.0d0
+      w(ixO^S, tracer(1)) = w(ixO^S,rho_)
     elsewhere (trace(ixO^S) == 2)
-      w(ixO^S, tracer(2)) = 1.0d0
+      w(ixO^S, tracer(2)) = w(ixO^S,rho_)
     elsewhere (trace(ixO^S) == 3)
-      w(ixO^S, tracer(3)) = 1.0d0
+      w(ixO^S, tracer(3)) = w(ixO^S,rho_)
     end where
 
     call hd_to_conserved(ixI^L, ixO^L, w, x)
-    print *, "End of grid setup"
   end subroutine initonegrid_usr
 
   subroutine set_wind_state_from_lower_boundary()
     integer :: boundary_R_index
     integer :: boundary_Z_index
 
-    double precision :: rho_w_cgs
-    double precision :: p_w_cgs
+    double precision :: rho_w_lookup
+    double precision :: p_w_lookup
+    double precision :: cs2_lookup
 
     ! The lower vertical lookup boundary is the first Zgrid point.
     boundary_Z_index = 1
@@ -2497,22 +2491,23 @@ contains
     end if
 
     ! The lookup tables are stored in CGS.
-    rho_w_cgs = rho_tab(boundary_R_index, boundary_Z_index)
-    p_w_cgs   = P_tab(boundary_R_index, boundary_Z_index)
+    rho_w_lookup = rho_tab(boundary_R_index, boundary_Z_index)
+    p_w_lookup   = P_tab(boundary_R_index, boundary_Z_index)
+    cs2_lookup   = p_w_lookup / rho_w_lookup
 
-    if (rho_w_cgs <= 0.0d0) then
+    if (rho_w_lookup <= 0.0d0) then
       call mpistop( &
           'non-positive density at the lower lookup boundary')
     end if
 
-    if (p_w_cgs <= 0.0d0) then
+    if (p_w_lookup <= 0.0d0) then
       call mpistop( &
           'non-positive pressure at the lower lookup boundary')
     end if
 
     ! Convert the CGS boundary state to AMRVAC code units.
-    rho_w = rho_w_cgs
-    p_w   = p_w_cgs
+    ! rho_w = rho_w_lookup
+    p_w   = rho_w * cs2_lookup
 
     ! v_rel is assumed to already be expressed in AMRVAC code units here.
     v_w = v_rel
@@ -2530,13 +2525,10 @@ contains
           '  z [cm]: ', Zgrid(boundary_Z_index)
 
       write(*,'(a,es16.8)') &
-          '  rho_w [g cm^-3]: ', rho_w_cgs
-
-      write(*,'(a,es16.8)') &
-          '  p_w [dyn cm^-2]: ', p_w_cgs
-
-      write(*,'(a,es16.8)') &
           '  rho_w [code units]: ', rho_w
+
+      write(*,'(a,es16.8)') &
+          '  rho_w_lookup [code units]: ', rho_w_lookup
 
       write(*,'(a,es16.8)') &
           '  p_w [code units]: ', p_w
