@@ -129,7 +129,8 @@ contains
     !Pressure: uniform (pressure balance)
     w(ixI^S, p_) = p_w
     !Tracer: 1 in blob material, 0 in wind material
-    if (hd_n_tracer > 0) w(ixI^S, tracer(1)) = blob(ixI^S)
+    !if (hd_n_tracer > 0) w(ixI^S, tracer(1)) = blob(ixI^S)
+    if (hd_n_tracer > 0) w(ixI^S, tracer(1)) = w(ixI^S, rho_) * blob(ixI^S)
 
     call eos%to_conserved(ixI^L, ixI^L, w, x)
   end subroutine initonegrid_usr

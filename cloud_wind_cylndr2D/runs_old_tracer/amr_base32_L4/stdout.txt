@@ -1,0 +1,135 @@
+ -----------------------------------------------------------------------------
+ -----------------------------------------------------------------------------
+ |         __  __ ____ ___        _    __  __ ______     ___    ____         |
+ |        |  \/  |  _ \_ _|      / \  |  \/  |  _ \ \   / / \  / ___|        |
+ |        | |\/| | |_) | |_____ / _ \ | |\/| | |_) \ \ / / _ \| |            |
+ |        | |  | |  __/| |_____/ ___ \| |  | |  _ < \ V / ___ \ |___         |
+ |        |_|  |_|_|  |___|   /_/   \_\_|  |_|_| \_\ \_/_/   \_\____|        |
+ -----------------------------------------------------------------------------
+ -----------------------------------------------------------------------------
+ EoS type: FI
+ Reading runs/amr/amr_base32_L4/amrvac.par
+ 
+ Output type | tsavestart |  dtsave   | ditsave | itsave(1) | tsave(1)
+         log | 0.000E+00  | 0.100E+00 | ******  |      0    | *********
+      normal | 0.000E+00  | 0.500E+00 | ******  |      0    | *********
+       slice | 0.000E+00  | ********* | ******  | ******    | *********
+   collapsed | 0.000E+00  | ********* | ******  | ******    | *********
+    analysis | 0.000E+00  | 0.500E-01 | ******  |      0    | *********
+ 
+         Domain size (cells): 32 80 
+                Level one dx: 0.125E+00 0.125E+00 
+           Refine estimation: Lohner's scheme
+           restart_from_file:  undefined
+                  converting: F
+
+ ==== cloud_wind_2D ====
+  chi (blob/wind density) =   0.10000000000000001     
+  wind Mach number =   0.80000000000000004     
+  wind speed (code units) =   0.80000000000000004     
+  gamma =    1.6666666670000001     
+  frame tracking =  T
+  t_cc = sqrt(chi_eff) R / v_wind =    3.9528470752104741     
+  regime: BUBBLE DRAG (chi < 1)
+  t_drag ~ 0.45 R / v_wind =   0.56250000000000000     
+ ====
+ ====HD run with settings====================
+ Using mod_hd_phys with settings:
+ SI_unit= F
+ Dimensionality   :           2
+ vector components:           2
+ coordinate set to type,slab:           2 F
+ number of variables          nw=           5
+     start index         iwstart=           1
+ number of      vector variables=           1
+ number of stagger variables nws=           0
+ number of    variables with BCs=           5
+ number of      vars with fluxes=           5
+ number of   vars with flux + BC=           4
+ number of   auxiliary variables=           0
+ number of extra vars without flux=           0
+ number of extra vars   for wextra=           0
+ number of auxiliary I/O variables=           5
+ number of             hd_n_tracer=           1
+     hd_energy= T
+     hd_gravity= F
+     hd_viscosity= F
+     hd_radiative_cooling= F
+     hd_cak_force= F
+     hd_radiation_fld= F
+     hd_thermal_conduction= F
+     hd_hyperbolic_thermal_conduction= F
+     hd_trac= F
+     hd_dust= F
+     hd_rotating_frame= F
+     hd_particles= F
+ number of             ghostcells=           2
+ number due to phys_wider_stencil=           0
+ ===========================================
+ ========EOS and UNITS===========
+ SI_unit       = F
+ gamma=   1.6666666670000001     
+ He_abundance  =  0.10000000000000001     
+ RR            =   1.0000000000000000     
+ ========EOS and UNITS===========
+ unit_time          =   1.0000000000000000     
+ unit_length        =   1.0000000000000000     
+ unit_velocity      =   1.0000000000000000     
+ unit_pressure      =   1.0000000000000000     
+ unit_numberdensity =   1.0000000000000000     
+ unit_density       =   1.0000000000000000     
+ unit_temperature   =   1.0000000000000000     
+ unit_mass          =   1.0000000000000000     
+ unit_Erad          =   1.0000000000000000     
+ unit_radflux       =   1.0000000000000000     
+ CHECK that p_u    1.0000000000000000       equals    1.0000000000000000     
+ CHECK that L_u    1.0000000000000000       equals    1.0000000000000000     
+ CHECK that M_u   1.0000000000000000       equals    1.0000000000000000     
+ density to numberdensity has factor      1.0000000000000000     
+                      compare  this to    2.3416704877999998E-024
+ pressure to n T has factor               1.0000000000000000     
+                      compare  this to    3.1754922399999997E-016
+ mean molecular weight mu is =   82543992.849137709       =   0.60869565217391308     
+ mass fraction hydrogen X is =   1.6726217770000000E-024  and this equals   0.71428571428571430     
+ mass fraction helium   Y is =  0.28571428571428575     
+  check that 1/mu   1.2114751970233125E-008  is equal to 2X+3Y/4=  0.21428571428571430     
+  ratio n_e/n_p=   1.2000000000000000     
+ ========UNITS===========
+ -------------------------------------------------------------------------------
+ Startup phase took :             0.042 sec
+ -------------------------------------------------------------------------------
+ Start integrating, print status every  3.00E+01 seconds
+   #        it        time          dt  wc-time(s)  active_grids
+   #         0  0.0000E+00  1.4082E-04  7.8000E-05            94
+ Relative wind reversed: inlet switched at t =  0.36115511743251949     
+ Relative wind reversed: inlet switched at t =  0.68549843242577446     
+   #      2955  1.9514E+00  7.2384E-04  3.0004E+01           271
+   #      4619  3.1385E+00  7.1367E-04  6.0021E+01           334
+   #      6216  4.2556E+00  6.9742E-04  9.0034E+01           286
+   #      8890  6.1326E+00  7.0905E-04  1.2004E+02           133
+ Total timeloop took        :      137.297 sec
+ Time spent on AMR          :        5.804 sec
+                  Percentage:         4.23 %
+ Time spent on IO in loop   :        0.265 sec
+                  Percentage:         0.19 %
+ Time spent on ghost cells  :        9.312 sec
+                  Percentage:         6.78 %
+ Time spent on eos          :        3.716 sec
+                  Percentage:         2.71 %
+   - update_eos             :        0.000 sec
+   - T_from_eint (TC)       :        0.000 sec
+   - csound2                :        0.670 sec
+   - cons/prim conversion   :        3.046 sec
+   - get_pthermal           :        0.000 sec
+ Time spent on WB transform :        0.096 sec
+ Time spent on WB inverse+C :        4.648 sec
+ Time spent on reconstruction:      10.695 sec
+ Time spent on computing    :      118.201 sec
+                  Percentage:        86.09 %
+ Cells updated / proc / sec :    3.341E+06
+ Total time spent on IO     :        0.265 sec
+ Total timeintegration took :      137.298 sec
+   #     11542   8.000E+00   0.000E+00   1.373E+02
+ -------------------------------------------------------------------------------
+ Finished AMRVAC in :           137.339 sec            0.153 core hour
+ -------------------------------------------------------------------------------
