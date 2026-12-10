@@ -1452,7 +1452,7 @@ contains
        if (hd_n_tracer >= 3) then 
         w(ixO^S, tracer(1)) = 0.0d0
         w(ixO^S, tracer(2)) = 0.0d0
-        w(ixO^S, tracer(3)) = rho_w
+        w(ixO^S, tracer(3)) = 1.0d0
        call eos%to_conserved(ixI^L, ixO^L, w, x)
       end if
     else
@@ -2417,8 +2417,8 @@ contains
     ! Initialize all primitive slots, including tracers, deterministically.
     w(ixO^S,1:nw) = 0.0d0
 
-    w(ixO^S,rho_) = rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))) +&
-                        0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM)) * rho_w
+    w(ixO^S,rho_) = rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM)) * rho_w
 
     ! cylindrical_3D vector order for this setup: (vR,vz,vphi).
     w(ixO^S,mom(1)) = 0.0d0
@@ -2426,8 +2426,8 @@ contains
     w(ixO^S,mom(3)) = vphi(ixO^S)
 
     ! Use the pressure stored in the coupled hydrostatic table.
-    w(ixO^S,p_) = (rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))) +&
-                        0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM)) * rho_w)*cs2(ixO^S)
+    w(ixO^S,p_) = (rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM)) * rho_w)*cs2(ixO^S)
 
     w(ixO^S, tracer(1)) = 0.0d0
     w(ixO^S, tracer(2)) = 0.0d0
