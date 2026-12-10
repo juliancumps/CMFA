@@ -1452,7 +1452,7 @@ contains
        if (hd_n_tracer >= 3) then 
         w(ixO^S, tracer(1)) = 0.0d0
         w(ixO^S, tracer(2)) = 0.0d0
-        w(ixO^S, tracer(3)) = 1.0d0
+        w(ixO^S, tracer(3)) = rho_w
        call eos%to_conserved(ixI^L, ixO^L, w, x)
       end if
     else
