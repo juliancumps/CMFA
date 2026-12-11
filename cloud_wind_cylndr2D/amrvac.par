@@ -1,76 +1,88 @@
-!Geometry: 2D axisymmetric (cylindrical_2D)
+!Parameter file for mod_usr.t: for the bubble drag case of Ghosh paper
+!Chi = 0.1, Mach 0.8
+
+!Geometry: 2D axisymmetric (cylindrical_2D). x1 = r, x2 = z (wind direction)
+
 
  &filelist
-   base_filename = 'output/bd_chi0p1_M0p8_'   !BubbleDrag_chi0.1_Mach0.8
+   base_filename = 'output/bd_chi0p1_M0p8_'   !stands for bubble drag, chi = 0.1, Mach = 0.8
    autoconvert = .true.                       !write .vtu files for ParaView
-   convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values
-   saveprim = .true.                          !Write rho, v1 (= v_r), v2 (= v_z), p (not momentum or energy)
+   convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values, written in parallel (MPI)
+   saveprim = .true.                          !.vtu files hold rho, v1 (= v_r), v2 (= v_z), p, trp1 (= rho*C)
+                                              !(Not momentum or energy), the .dat files hold conserved variables
    nwauxio = 5                                !Extra variables: T, rhotr, logrho, v2_lab, y_lab
  /
 
  &savelist
    itsave(1,1) = 0                            !log file at step 0
-   itsave(1,2) = 0                            !data file at step 0
+   itsave(1,2) = 0                            !data file (.dat+.vtu) at step 0
    dtsave_log = 0.1d0                         !log every 0.1 time units
-   dtsave_dat = 0.3953d0                      !snapshot every 0.3953 (0.1 t_cc), approx 200 snapshots to t=79.06
+   dtsave_dat = 0.3953d0                      !snapshot every 0.3953 (= 0.1 t_cc)..about 200 snapshots up to t = 79.06
    itsave(1,5) = 0                            !history.csv at step 0
    dtsave_custom = 0.1d0                      !history.csv every 0.1 time units
  /
 
  &stoplist
-   time_max = 79.06d0               !Around 20 t_cc
+   time_max = 79.06d0   !20 t_cc, with t_cc = sqrt(1/chi) R / v_w = sqrt(10) / 0.8 = 3.953 (paper: run to 20 t_cc)
  /
 
  &methodlist
    time_stepper = 'threestep'           !3-stage time stepper...
    time_integrator = 'ssprk3'          !... SSP Runge-Kutta 3 (RK2 is what the paper uses)
-   flux_scheme = 20*'hllc'             !HLLC approximate Riemann solver (same as the paper)
-   limiter = 20*'vanleer'              !slope limiter (TVD) (the paper does not state which limiter it uses)
+   flux_scheme = 20*'hllc'             !HLLC approx Riemann solver (same as the paper)
+   limiter = 20*'vanleer'              !van Leer slope limiter (TVD) for the linear reconstruction...
+                                       !The paper uses linear reconstruction, but does not give the limiter
  /
 
  &boundlist
-   ! 4 values = rho, m1, m2, e (the tracer uses the boundary type of rho)
-   typeboundary_min1 = 'symm','asymm','symm','symm'             !r = 0 : axis (v_r changes sign)
-   typeboundary_max1 = 4*'cont'                                  !outer r : zero gradient (outflow)
-   typeboundary_min2 = 4*'special'                              !lower z : wind inflow at v_w - frame_vy, or outflow if the relative wind reverses
-   typeboundary_max2 = 4*'special'                                !upper z : outflow, or inflow if the relative wind reverses
+   !4 values = rho, m1, m2, e (no tracer as amrvac gives it the boundary type of rho_
+   typeboundary_min1 = 'symm','asymm','symm','symm'       !r = 0:       axis. v_r changes sign (asymm), the other variables are mirrored (symm)
+   typeboundary_max1 = 4*'cont'                         !outer r:       zero gradient (outflow)
+   typeboundary_min2 = 4*'special'                      !lower z:       specialbound_usr. Wind inlet at v_w - frame_vy...
+                                                        !               ...or outflow if the relative wind reverses
+   typeboundary_max2 = 4*'special'                     !upper z :       specialbound_usr. Outflow....or inlet if the relative wind reverses
  /
 
  &meshlist
    refine_criterion = 3           !Lohner error estimator
-   refine_max_level = 2           !1:8, 2:16 3:32 cells per R (paper uses 2)
-   w_refine_weight(1) = 0.5d0     !refine on density...
-   w_refine_weight(5) = 0.5d0     !... and on the tracer
+   refine_max_level = 3           !level 1: 8, 2: 16, 3: 32 cells/R (the paper uses uniform grid with 16 cells/R)
+
+   w_refine_weight(1) = 0.5d0     !refine on density (w index 1)...
+   w_refine_weight(5) = 0.5d0     !...and on the tracer (w index 5, order: rho, m1, m2, em, tracer)
+
    block_nx1 = 16                   !16 x 16 cells per block
    block_nx2 = 16
+
    domain_nx1 = 32               !level 1: 32 x 80 cells (8 per R), 2 x 5 blocks
    domain_nx2 = 80
+
    xprobmin1 = 0d0             !r from 0 (axis)...  
    xprobmax1 = 4.0d0           !... to 4 R (paper box is 8 R wide)
-   xprobmin2 = -5.0d0          !z: 10 R long (wind along +z)
-   xprobmax2 = 5.0d0
+
+   xprobmin2 = -5.0d0          ! z from -5 R ...
+   xprobmax2 = 5.0d0           !..to 5 R: 10 R long (the paper uses 40 R) but frame tracking keeps the bubble near z=0.
  /
 
  &paramlist
    courantpar = 0.3d0     !CFL number 0.3 (same as the paper)
-   slowsteps = 10       !smaller time steps in the first 10 steps
+   slowsteps = 10       !dt starts small and increases to the CFL value in the first 10 steps (as in the paper)
  /
 
  &hd_list
-   hd_n_tracer = 1  !One passive tracer for bubble material
+   hd_n_tracer = 1  ! 1 passive tracer for bubble material (stored as rho*C, see mod_usr.t)
  /
 
  &eos_list
-   gamma = 1.666666667d0 !Adiabatic, monatomic gas
+   gamma = 1.666666667d0 !~5/3: adiabatic, monatomic gas
  /
 
  &usr_list
-   chi = 0.1d0                              !Bubble density / wind density (chi < 1, so this is bubble drag case )
-   mach_wind = 0.8d0                       !Wind Mach number
-   r_cl = 1.0d0                            !Bubble radius
-   x_cl = 0.0d0                            !Bubble center, r (must be 0: on the axis)
-   y_cl = 0.0d0                            !Bubble center, z
-   smooth_w = 0.02d0    !Was0.05d0         !Width of the tanh bubble edge (in R)
-   wind_everywhere = .true.                !Wind fills the box at t = 0 (Same as the paper)
-   track_frame = .true.                   !toggle for frame tracking (keeps the bubble near z = 0 on the grid)
+   chi = 0.1d0                              !bubble density / wind density (chi<1, so this is the bubble drag case)
+   mach_wind = 0.8d0                       !wind Mach number (subsonic)
+   r_cl = 1.0d0                            !bubble radius
+   x_cl = 0.0d0                            !bubble center, r (must be 0: so bubble is on axis)
+   y_cl = 0.0d0                            !bubble center, z
+   smooth_w = 0.02d0    !Was0.05d0         !width of the tanh bubble edge (in R)
+   wind_everywhere = .true.                !wind fills the box at t=0 (same as the paper, Fig. 10)
+   track_frame = .true.                   !Toggle for frame tracking (keeps the bubble near z = 0 on the grid)
  /
