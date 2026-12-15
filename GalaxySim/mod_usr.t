@@ -90,6 +90,8 @@ module mod_galaxy_lookup
 
 contains
 
+  ! Sign of value: +1, -1, or 0 for value = 0. Used for d|z|/dz in the
+  ! temperature derivatives.
   pure double precision function safe_sign(value) result(sign_value)
     double precision, intent(in) :: value
 
@@ -106,6 +108,11 @@ contains
   ! Expression evaluation
   !============================================================================
 
+  ! Temperature T(R,z) of the model galaxy (equations 7 and 8 of the paper) and
+  ! the derivatives d(1/T)/dR and d(1/T)/dz needed for the rotation curve.
+  ! log10(T) goes from T_ISM in the disc to T_CGM in the halo through tanh
+  ! steps in R and |z|, and from T_CGM to T_ICM through a tanh step in the
+  ! spherical radius around r0_CGM.
   subroutine evaluate_temperature_and_derivatives( &
       R, z, T, dTinv_dR, dTinv_dz)
 
@@ -327,6 +334,12 @@ contains
 
   end subroutine evaluate_temperature_and_derivatives
   
+  ! Radial derivative of the gravitational potential, dPhi/dR.
+  ! MN: Miyamoto-Nagai stellar disc, Phi = -G M_star / sqrt(R^2 + (a_star +
+  !     sqrt(z^2 + b_star^2))^2).
+  ! DM: NFW dark matter halo, Phi = -G M_vir / fc * ln(1 + r/r_s) / r,
+  !     with r = sqrt(R^2 + z^2 + d_halo^2) (d_halo softens the centre).
+  ! The same formulas are used in the gravity routine of mod_usr.
   subroutine gravpot_der_R(R, z, dphi_dR)
     double precision, intent(in) :: R, Z
     double precision, intent(out) :: dphi_dR
@@ -350,6 +363,7 @@ contains
     dphi_dR = dPhi_dR_DM + dPhi_dR_MN
   end subroutine gravpot_der_R
 
+  ! Vertical derivative of the same potential, dPhi/dz.
   subroutine gravpot_der_z(R, z, dphi_dz)
     double precision, intent(in) :: R, Z
     double precision, intent(out) :: dphi_dz
@@ -373,6 +387,11 @@ contains
     dphi_dz = dPhi_dz_DM + dPhi_dz_MN
   end subroutine gravpot_der_z
 
+  ! All thermodynamic quantities at one lookup point: T, the isothermal sound
+  ! speed squared cs2 = k_B T / (mu mp), the derivatives of 1/T and the
+  ! gradient of the potential. The commented SymPy expressions below are the
+  ! original symbolic versions, kept for reference; the active code calls
+  ! evaluate_temperature_and_derivatives and gravpot_der_R/z instead.
   subroutine evaluate_thermo_point(R, z, T, cs2, dTinv_dR, dTinv_dz, &
                                    dphi_dR, dphi_dz)
     double precision, intent(in)  :: R
@@ -568,6 +587,17 @@ contains
   ! Table construction
   !============================================================================
 
+  ! Builds the equilibrium of the rotating galaxy on the (R,z) lookup grid and
+  ! writes three files (only rank 0 does this):
+  !   thermo table: T, cs2, d(1/T)/dR, d(1/T)/dz, dPhi/dR, dPhi/dz
+  !   J table:      K = vphi^2/R, from the baroclinic condition
+  !                 K = T * integral( dPhi/dR d(1/T)/dz - dPhi/dz d(1/T)/dR ) dz
+  !   hydro table:  rho, vphi, P and the tracer label (1 ISM, 2 CGM, 3 ICM)
+  ! The pressure follows from hydrostatic equilibrium with rotation:
+  !   d ln P/dR = (vphi^2/R - dPhi/dR) / cs2  in the midplane, starting from
+  !              rho = rho00 at R(reference_R_index),
+  !   d ln P/dz = -dPhi/dz / cs2             up and down from the midplane.
+  ! All integrals use the trapezoidal rule.
   subroutine create_all_lookup_tables(thermo_file, j_file, hydro_file, &
                                       R, Z, reference_R_index)
     character(len=*), intent(in) :: thermo_file
@@ -697,6 +727,7 @@ contains
           count(dphi_dz*dTinv_dR /= 0.0d0)
     end if
 
+    ! Baroclinic integrand. Integrating it along z gives vphi^2/R (times T).
     integrand = dphi_dR*dTinv_dz - dphi_dz*dTinv_dR
 
     if (mype == 0) then
@@ -758,6 +789,7 @@ contains
     allocate(logP_midplane(nr), logP(nr,nz))
     allocate(rho(nr,nz), vphi(nr,nz), P(nr,nz), trace(nr,nz))
 
+    ! Start of the midplane integration: rho = rho00 at the reference radius.
     logP_midplane(reference_R_index) = &
          log(rho00*cs2(reference_R_index,midplane_index))
 
@@ -812,6 +844,9 @@ contains
       end do
     end do
 
+    ! Density from the isothermal equation of state, rotation from K, and the
+    ! tracer label from the temperature: below 3 T_ISM is disc gas, below
+    ! T_ICM/3 is halo gas, everything hotter is ICM.
     P   = exp(logP)
     rho = P/cs2
 
@@ -838,6 +873,8 @@ contains
   ! File output
   !============================================================================
 
+  ! Each table file has a header (magic label, version, nr, nz), then the R
+  ! and z axes, then the values. Writes the thermo table.
   subroutine write_thermo_table(filename, R, Z, T, cs2, dTinv_dR, &
                                 dTinv_dz, dphi_dR, dphi_dz)
     character(len=*), intent(in) :: filename
@@ -859,6 +896,7 @@ contains
     close(unit)
   end subroutine write_thermo_table
 
+  ! Writes the rotation table K = vphi^2/R (header, axes, values).
   subroutine write_J_table(filename, R, Z, K)
     character(len=*), intent(in) :: filename
     double precision, intent(in) :: R(:), Z(:), K(:,:)
@@ -878,6 +916,8 @@ contains
     close(unit)
   end subroutine write_J_table
 
+  ! Writes the table used for the initial condition: rho, vphi, P and the
+  ! tracer label.
   subroutine write_hydro_table(filename, R, Z, rho, vphi, P, trace)
     character(len=*), intent(in) :: filename
     double precision, intent(in) :: R(:), Z(:)
@@ -903,6 +943,8 @@ contains
   ! File input and validation
   !============================================================================
 
+  ! True if the existing thermo table was made on exactly this R,z grid, so
+  ! the old tables can be reused instead of being recomputed.
   logical function thermo_grid_matches(filename, R, Z) result(matches)
     character(len=*), intent(in) :: filename
     double precision, intent(in) :: R(:), Z(:)
@@ -941,6 +983,8 @@ contains
     deallocate(file_R, file_Z)
   end function thermo_grid_matches
 
+  ! Opens a lookup file and checks its label (magic) and version, so an old
+  ! or wrong file is never used. Returns the open unit and the table size.
   subroutine read_table_header(filename, expected_magic, unit, nr, nz)
     character(len=*), intent(in)  :: filename
     character(len=*), intent(in)  :: expected_magic
@@ -961,6 +1005,7 @@ contains
     end if
   end subroutine read_table_header
 
+  ! Stores the R and z axes read from a file in Rgrid and Zgrid.
   subroutine replace_axes(R, Z)
     double precision, intent(in) :: R(:), Z(:)
 
@@ -972,6 +1017,8 @@ contains
     Zgrid = Z
   end subroutine replace_axes
 
+  ! The three routines below read the thermo, J and hydro tables into the
+  ! module arrays. Only the hydro table is needed to start the run.
   subroutine read_thermo_table(filename)
     character(len=*), intent(in) :: filename
 
@@ -1039,6 +1086,7 @@ contains
     deallocate(R, Z)
   end subroutine read_hydro_table
 
+  ! Allocates all lookup arrays (used when every table is read).
   subroutine allocate_lookup_storage(nr, nz)
     integer, intent(in) :: nr, nz
 
@@ -1050,6 +1098,8 @@ contains
     allocate(rho_tab(nr,nz), vphi_tab(nr,nz), P_tab(nr,nz), trace_tab(nr, nz))
   end subroutine allocate_lookup_storage
 
+  ! Allocates only the arrays of the hydro table (used on the MPI ranks that
+  ! receive the table from rank 0).
   subroutine allocate_hydro_lookup_storage(nr, nz)
     integer, intent(in) :: nr
     integer, intent(in) :: nz
@@ -1063,6 +1113,7 @@ contains
     allocate(trace_tab(nr, nz))
   end subroutine allocate_hydro_lookup_storage
 
+  ! Checks that the axes increase and that cs2, rho and P are positive.
   subroutine validate_loaded_tables()
     call validate_axes(Rgrid, Zgrid, 'lookup tables')
 
@@ -1071,6 +1122,8 @@ contains
     if (minval(P_tab) <= 0.0d0) call mpistop('lookup table contains non-positive pressure')
   end subroutine validate_loaded_tables
 
+  ! Checks the hydro table after reading: arrays allocated, sizes consistent,
+  ! all values finite, rho and P positive and vphi not negative.
   subroutine validate_hydro_table()
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
@@ -1148,6 +1201,7 @@ contains
     end if
   end subroutine validate_hydro_table
 
+  ! Checks that both axes have at least two points and strictly increase.
   subroutine validate_axes(R, Z, caller)
     double precision, intent(in) :: R(:), Z(:)
     character(len=*), intent(in) :: caller
@@ -1171,6 +1225,8 @@ contains
   ! Bilinear interpolation
   !============================================================================
 
+  ! Index i with axis(i) <= coordinate < axis(i+1), found by bisection.
+  ! Points outside the axis use the first or last interval.
   integer function bracket_index(axis, coordinate) result(index)
     double precision, intent(in) :: axis(:)
     double precision, intent(in) :: coordinate
@@ -1203,6 +1259,7 @@ contains
     index = lower
   end function bracket_index
 
+  ! Bilinear interpolation of a lookup field at (R,z).
   double precision function bilinear_interpolate(R, Z, field) result(value)
     double precision, intent(in) :: R, Z
     double precision, intent(in) :: field(:,:)
@@ -1222,6 +1279,8 @@ contains
              weight_R       *weight_Z       *field(i+1,j+1)
   end function bilinear_interpolate
 
+  ! Tracer label at (R,z), taken from the nearest lookup point (a label cannot
+  ! be averaged).
   integer function trace_interpolate(R, Z, trace) result(value)
     double precision, intent(in) :: R, Z
     integer, intent(in) :: trace(:,:)
@@ -1229,9 +1288,23 @@ contains
     integer :: i, j
     i = bracket_index(Rgrid, R)
     j = bracket_index(Zgrid, Z)
-    value = max(trace(i,j), trace(i+1,j), trace(i,j+1), trace(i+1,j+1))
+    if (abs(Rgrid(i) - R) <= abs(Rgrid(i+1) - R)) then
+      if (abs(Zgrid(j) - Z) <= abs(Zgrid(j+1) - Z)) then
+        value = trace(i, j)
+      else
+        value = trace(i, j+1)
+      end if
+    else
+      if (abs(Zgrid(j) - Z) <= abs(Zgrid(j+1) - Z)) then
+        value = trace(i+1, j)
+      else 
+        value = trace(i+1, j+1)
+      end if
+    end if
   end function trace_interpolate
 
+  ! Fills rho, vphi, P and the tracer label for every cell centre of one
+  ! AMRVAC block by interpolating the hydro table.
   subroutine interpolate_hydro_block(ixI^L, ixO^L, x, rho, vphi, P, trace)
     integer, intent(in) :: ixI^L, ixO^L
 
@@ -1279,6 +1352,27 @@ end module mod_galaxy_lookup
 ! Lookup files contain CGS quantities. AMRVAC coordinates are converted to CGS
 ! before interpolation, and interpolated primitive variables are converted back
 ! to code units before hd_to_conserved is called.
+!
+! Physical setup (Ghosh, Dutta & Sharma 2024, MNRAS 531, 3445):
+!   a rotating ISM disc (T_ISM) inside a hot, non-rotating CGM (T_CGM), held
+!   by the gravity of a stellar disc (Miyamoto-Nagai) and a dark matter halo
+!   (NFW). We work in the rest frame of the galaxy, so the ICM (T_ICM) enters
+!   as a wind along +z with speed v_rel and number density number_density_w.
+!
+! Order of operations:
+!   1. usr_init reads /usr_list/, sets the units and registers the user
+!      routines below.
+!   2. initglobaldata_usr converts the parameters to code units, creates the
+!      lookup tables if needed (create_all_lookup_tables) and sends them to
+!      every MPI rank.
+!   3. initonegrid_usr interpolates the tables onto each block and blends the
+!      galaxy into the wind outside r0_CGM.
+!   4. During the run: gravity is the external potential, specialbound_usr
+!      feeds the wind in at the lower z boundary, and disc_refine_grid
+!      controls where the mesh is refined.
+!
+! Tracers: tracer(1) = ISM, tracer(2) = CGM, tracer(3) = ICM. Each stores
+! rho times the mass fraction of that gas, so it is advected like a density.
 !=============================================================================
 module mod_usr
   use mod_hd
@@ -1317,14 +1411,27 @@ module mod_usr
   ! Frame tracking 
   ! The grid moves in +z at frame_vz (lab frame). frame_z is the distance the
   ! grid moved. Lab-frame vz = grid vz + frame_vz (vr, vphi does not change)
-  logical :: track_frame = .true.
+  logical :: track_frame = .false.   ! off: the galaxy stays fixed in its own potential (as in the paper)
   double precision :: frame_vz = 0.0d0
   double precision :: frame_z = 0.0d0
   integer :: inlet_switches = 0
 
   ! user parameters (read from &usr_list) 
-  double precision :: v_rel = 0.8d0   ! wind speed
+  double precision :: v_rel = 1.0d0   ! wind speed
+  double precision :: number_density_w = 1.0d0 ! wind number density
   logical :: wind_everywhere = .true. ! .true. : wind fills the box at t=0 (as in the paper)
+
+  ! Disc-only refinement (read from &usr_list).
+  ! With disc_refine = .true., blocks that reach into the box R < disc_Rmax,
+  ! |z| < disc_zmax are forced up to disc_level and kept there; every other
+  ! block is capped at outside_max_level (the usual Lohner criterion still
+  ! decides where to refine below that cap). Lengths are in code units (kpc).
+  ! With disc_refine = .false. refinement works exactly as before.
+  logical :: disc_refine = .false.
+  integer :: disc_level = 5
+  integer :: outside_max_level = 4
+  double precision :: disc_Rmax = 26.0d0
+  double precision :: disc_zmax = 2.0d0
 
   ! Wind reference state in AMRVAC code units.
   double precision :: rho_w = 0.0d0
@@ -1337,13 +1444,14 @@ contains
   ! Parameter input and AMRVAC registration
   !============================================================================
 
+  ! Reads the user parameters from the /usr_list/ namelist in the .par file(s).
   subroutine usr_params_read(files)
     character(len=*), intent(in) :: files(:)
 
     integer :: n
 
     namelist /usr_list/ &
-         v_rel, wind_everywhere, track_frame, &
+         v_rel, number_density_w, wind_everywhere, track_frame, &
          thermo_table_file, J_table_file, hydro_table_file, &
          table_nR, table_nZ, &
          R_table_spacing, Z_table_spacing, &
@@ -1353,7 +1461,8 @@ contains
          r_s, G, M_vir, m_star, fc, d_halo, a_star, b_star, &
          T_CGM, T_ICM, T_ISM, &
          r0_CGM, R0_ISM, sigma_R_ISM, sigma_r_CGM, &
-         z0_ISM, sigma_z_ISM, mu, rho00, k_B, mp
+         z0_ISM, sigma_z_ISM, mu, rho00, k_B, mp, &
+         disc_refine, disc_level, outside_max_level, disc_Rmax, disc_zmax
 
     do n = 1, size(files)
       open(unitpar, file=trim(files(n)), status='old')
@@ -1362,6 +1471,9 @@ contains
     end do
   end subroutine usr_params_read
 
+  ! Called once by AMRVAC at start-up: reads the parameters, sets the units
+  ! (kpc, solar mass, K and 1e-24 dyn/cm^2 in our .par files), connects the
+  ! user routines to AMRVAC and selects 3D cylindrical coordinates (R,z,phi).
   subroutine usr_init()
     use mpi
     call usr_params_read(par_files)
@@ -1375,17 +1487,6 @@ contains
     unit_temperature   = usr_unit_temperature
     unit_pressure      = usr_unit_pressure
 
-    if (mype == 0) then
-      write(*,'(a)') 'Units immediately before hd_activate:'
-      write(*,'(a,es24.16)') '  unit_length      = ', unit_length
-      write(*,'(a,es24.16)') '  unit_density     = ', unit_density
-      write(*,'(a,es24.16)') '  unit_temperature = ', unit_temperature
-      write(*,'(a,es24.16)') '  unit_mass        = ', unit_mass
-      write(*,'(a,es24.16)') '  unit_time        = ', unit_time
-      write(*,'(a,es24.16)') '  unit_velocity    = ', unit_velocity
-      write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
-    end if
-
     usr_set_parameters     => initglobaldata_usr
     usr_init_one_grid      => initonegrid_usr
     usr_special_bc         => specialbound_usr
@@ -1394,6 +1495,7 @@ contains
     usr_process_adv_global => follow_cloud
     usr_write_analysis     => cloud_history
     usr_gravity            => gravity
+    usr_refine_grid        => disc_refine_grid
 
     call set_coordinate_system('cylindrical_3D')
     call hd_activate()
@@ -1410,6 +1512,7 @@ contains
     end if
   end subroutine usr_init
 
+  ! Stops the run early if a unit or table size in the .par file is invalid.
   subroutine validate_user_parameters()
     if (usr_unit_length      <= 0.0d0 .or. &
         usr_unit_mass        <= 0.0d0 .or. &
@@ -1450,7 +1553,7 @@ contains
        if (hd_n_tracer >= 3) then 
         w(ixO^S, tracer(1)) = 0.0d0
         w(ixO^S, tracer(2)) = 0.0d0
-        w(ixO^S, tracer(3)) = 1.0d0
+        w(ixO^S, tracer(3)) = rho_w
        call eos%to_conserved(ixI^L, ixO^L, w, x)
       end if
     else
@@ -1491,6 +1594,7 @@ contains
 
   end subroutine extra_var_output
 
+  ! Names of the extra output variables above, in the same order.
   subroutine extra_var_names_output(varnames)
     character(len=*) :: varnames
     varnames = 'T rhotr logrho v2_lab z_lab'
@@ -1514,7 +1618,7 @@ contains
        igrid = igrids(iigrid)
        rho(ixM^T) = ps(igrid)%w(ixM^T, rho_)
        ! Weight = clipped tracer * cell volume. Do not clip the evolved tracer.
-       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(2))) * ps(igrid)%dvolume(ixM^T)
+       q(ixM^T) = max(0.0d0, ps(igrid)%w(ixM^T, tracer(1))) * ps(igrid)%dvolume(ixM^T)
        local(1) = local(1) + sum(q(ixM^T))
        local(2) = local(2) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(1))/rho(ixM^T))
        local(3) = local(3) + sum(q(ixM^T)*ps(igrid)%w(ixM^T, mom(2))/rho(ixM^T))
@@ -1592,6 +1696,9 @@ contains
     first_call = .false.
   end subroutine cloud_history
 
+  ! External gravity used during the run: g = -grad Phi, with the same
+  ! stellar disc (MN) and dark matter halo (DM) potential as gravpot_der_R/z.
+  ! x(:,1) = R and x(:,2) = z. The potential is axisymmetric, so g_phi = 0.
   subroutine gravity(ixI^L,ixO^L,wCT,x,gravity_field)
     integer, intent(in)             :: ixI^L, ixO^L
     double precision, intent(in)    :: x(ixI^S,1:ndim)
@@ -1646,6 +1753,7 @@ contains
   ! Full-domain lookup-grid construction
   !============================================================================
 
+  ! Lookup axes covering the whole AMRVAC domain (xprobmin/xprobmax).
   subroutine build_full_domain_axes(R, Z)
     double precision, allocatable, intent(out) :: R(:)
     double precision, allocatable, intent(out) :: Z(:)
@@ -1664,6 +1772,10 @@ contains
     Z = Z
   end subroutine build_full_domain_axes
 
+  ! Builds one lookup axis between xmin and xmax with the spacing chosen in
+  ! the .par file: 'linear', 'log', 'power', 'asinh', 'sinh', or 'paper'.
+  ! 'paper' copies the grid of Ghosh et al. (2024), see below; our .par files
+  ! use 'paper' for both R and z.
   subroutine make_axis(xmin, xmax, spacing, stretch, axis, label)
     double precision, intent(in)  :: xmin, xmax
     double precision, intent(in)  :: stretch
@@ -1761,6 +1873,8 @@ contains
     end select
   end subroutine make_axis
 
+  ! For 'paper' spacing, the stretch parameter is the number of lookup points
+  ! per paper cell. It must be an integer >= 1.
   integer function get_oversampling_factor( &
       stretch, axis_name) result(factor)
 
@@ -1787,6 +1901,9 @@ contains
     end if
   end function get_oversampling_factor
 
+  ! Radial axis of the paper: 600 uniform cells (50 pc) from R = 0.1 to 30 kpc,
+  ! then 220 geometrically stretched cells out to 240 kpc. Each cell is split
+  ! into 'oversampling' lookup points.
   subroutine make_paper_radial_axis(axis, oversampling)
     double precision, intent(out) :: axis(:)
     double precision, intent(in)  :: oversampling
@@ -1916,6 +2033,9 @@ contains
     end if
   end subroutine make_paper_radial_axis
 
+  ! Vertical axis of the paper: 160 uniform cells (50 pc) for |z| < 4 kpc,
+  ! and 240 geometrically stretched cells on each side out to |z| = 240 kpc.
+  ! Each cell is split into 'oversampling' lookup points.
   subroutine make_paper_vertical_axis(axis, oversampling)
     double precision, intent(out) :: axis(:)
     double precision, intent(in)  :: oversampling
@@ -2077,6 +2197,8 @@ contains
     end if
   end subroutine make_paper_vertical_axis
 
+  ! Finds the growth factor between neighbouring stretched cells, so that the
+  ! stretched cells starting from uniform_width cover target_length exactly.
   double precision function solve_geometric_ratio( &
       uniform_width, number_stretched_cells, target_length) &
       result(ratio)
@@ -2149,6 +2271,8 @@ contains
     ratio = 0.5d0*(lower_ratio+upper_ratio)
   end function solve_geometric_ratio
 
+  ! Total length of number_stretched_cells cells, each 'ratio' times wider
+  ! than the previous one, starting from uniform_width.
   double precision function geometric_stretched_length( &
       uniform_width, ratio, number_stretched_cells) &
       result(length)
@@ -2175,6 +2299,8 @@ contains
   ! File creation, loading and MPI distribution
   !============================================================================
 
+  ! Rank 0 reuses the lookup files if all three exist and were made on the
+  ! same grid; otherwise it builds them again. The other ranks wait.
   subroutine ensure_lookup_files()
     use mpi
 
@@ -2226,6 +2352,9 @@ contains
     end if
   end subroutine ensure_lookup_files
 
+  ! Called once by AMRVAC before the grid is built. Converts the physical
+  ! parameters to code units, makes sure the lookup tables exist, reads the
+  ! hydro table on rank 0, sends it to all ranks and sets the wind state.
   subroutine initglobaldata_usr()
     use mpi
 
@@ -2245,11 +2374,26 @@ contains
       write(*,'(a,es24.16)') '  unit_pressure    = ', unit_pressure
     end if
 
+    if (disc_refine) then
+      if (disc_level > refine_max_level .or. outside_max_level > disc_level .or. &
+          outside_max_level < 1 .or. disc_Rmax <= 0.0d0 .or. disc_zmax <= 0.0d0) then
+        call mpistop('disc_refine: need 1 <= outside_max_level <= disc_level <= refine_max_level, '// &
+                     'and positive disc_Rmax, disc_zmax')
+      end if
+      if (mype == 0) then
+        write(*,'(a,i0,a,f8.2,a,f8.2,a,i0)') 'Disc refinement: level ', disc_level, &
+             ' for R < ', disc_Rmax, ', |z| < ', disc_zmax, '; elsewhere max level ', outside_max_level
+      end if
+    end if
+
     if (tables_loaded) return
+    ! Convert the constants, the wind speed (km/s) and the temperatures to code
+    ! units. The lookup tables are then built directly in code units.
     G = G * unit_mass * unit_time**2 / unit_length**3
     k_B = k_B * unit_temperature * unit_time**2 / (unit_length**2 * unit_mass) 
     mp = mp / unit_mass
     v_rel = v_rel * 1.0d5 / unit_velocity
+    rho_w = number_density_w * unit_length**3 * mu * mp
     T_CGM = T_CGM / unit_temperature
     T_ISM = T_ISM / unit_temperature
     T_ICM = T_ICM / unit_temperature
@@ -2307,6 +2451,7 @@ contains
     end if
   end subroutine initglobaldata_usr
 
+  ! Sends a real array from rank 0 to all MPI ranks.
   subroutine broadcast_double_array(array, count, label)
     use mpi
 
@@ -2323,6 +2468,7 @@ contains
     end if
   end subroutine broadcast_double_array
 
+  ! Sends an integer array from rank 0 to all MPI ranks.
   subroutine broadcast_integer_array(array, count, label)
     use mpi
 
@@ -2346,6 +2492,8 @@ contains
   ! Per-block initial condition
   !============================================================================
 
+  ! Stops the run if a block has cell centres outside the lookup table, where
+  ! the interpolation would not be valid.
   subroutine assert_block_inside_lookup(ixI^L, ixO^L, x)
     integer, intent(in) :: ixI^L, ixO^L
     double precision, intent(in) :: x(ixI^S,1:ndim)
@@ -2370,6 +2518,12 @@ contains
     end if
   end subroutine assert_block_inside_lookup
 
+  ! Initial condition for one block. Inside r0_CGM the gas is the rotating
+  ! galaxy in equilibrium (interpolated from the hydro table). Outside it, a
+  ! tanh step of width sigma_r_CGM blends density and velocity into the wind:
+  ! rho -> rho_w and vz -> v_rel. The pressure is rho * cs2 from the table, so
+  ! the temperature profile of the paper is kept. Each tracer gets rho in the
+  ! cells with its label and 0 elsewhere.
   subroutine initonegrid_usr(ixI^L, ixO^L, w, x)
     use, intrinsic :: ieee_arithmetic
     integer, intent(in) :: ixI^L, ixO^L
@@ -2407,13 +2561,18 @@ contains
       call mpistop("NaN vphi after interpolation")
     end if
 
+    ! Spherical radius and the wind velocity: 0 in the halo, v_rel outside r0_CGM.
     r(ixI^S) = sqrt(x(ixI^S, 1)**2 + x(ixI^S, 2)**2)
-    wind(ixI^S) = v_rel * 0.5d0 * (1 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
+    wind(ixI^S) = v_rel * 0.5d0 * (1.0d0 + tanh((r(ixI^S) - r0_CGM) / sigma_r_CGM))
+    ! rho and P are interpolated on ixO only, so cs2 is computed on ixO only.
+    cs2(ixO^S) = P(ixO^S) / rho(ixO^S)
 
     ! Initialize all primitive slots, including tracers, deterministically.
     w(ixO^S,1:nw) = 0.0d0
 
-    w(ixO^S,rho_) = rho(ixO^S)
+    ! All arrays on the right-hand side use the same ixO range as the left-hand side.
+    w(ixO^S,rho_) = rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM)) * rho_w
 
     ! cylindrical_3D vector order for this setup: (vR,vz,vphi).
     w(ixO^S,mom(1)) = 0.0d0
@@ -2421,30 +2580,63 @@ contains
     w(ixO^S,mom(3)) = vphi(ixO^S)
 
     ! Use the pressure stored in the coupled hydrostatic table.
-    w(ixO^S,p_) = P(ixO^S)
+    w(ixO^S,p_) = (rho(ixO^S) * (1.0d0 - 0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM))) +&
+                        0.5d0 * (1.0d0 + tanh((r(ixO^S) - r0_CGM) / sigma_r_CGM)) * rho_w)*cs2(ixO^S)
 
     w(ixO^S, tracer(1)) = 0.0d0
     w(ixO^S, tracer(2)) = 0.0d0
     w(ixO^S, tracer(3)) = 0.0d0
 
     where (trace(ixO^S) == 1)
-      w(ixO^S, tracer(1)) = 1.0d0
+      w(ixO^S, tracer(1)) = w(ixO^S,rho_)
     elsewhere (trace(ixO^S) == 2)
-      w(ixO^S, tracer(2)) = 1.0d0
+      w(ixO^S, tracer(2)) = w(ixO^S,rho_)
     elsewhere (trace(ixO^S) == 3)
-      w(ixO^S, tracer(3)) = 1.0d0
+      w(ixO^S, tracer(3)) = w(ixO^S,rho_)
     end where
 
     call hd_to_conserved(ixI^L, ixO^L, w, x)
-    print *, "End of grid setup"
   end subroutine initonegrid_usr
 
+  !============================================================================
+  ! Disc-only refinement: disc_level inside the disc box, at most
+  ! outside_max_level everywhere else. AMRVAC calls this for every block each
+  ! time it checks refinement. refine = 1 forces refinement, refine = -1
+  ! forbids it, coarsen = -1 forbids coarsening; 0 leaves it to the Lohner
+  ! estimator. x(:,1) = R and x(:,2) = z (cylindrical_3D, code units = kpc).
+  !============================================================================
+  subroutine disc_refine_grid(igrid, level, ixI^L, ixO^L, qt, w, x, refine, coarsen)
+    integer, intent(in)          :: igrid, level, ixI^L, ixO^L
+    double precision, intent(in) :: qt, w(ixI^S,1:nw), x(ixI^S,1:ndim)
+    integer, intent(inout)       :: refine, coarsen
+
+    if (.not. disc_refine) return
+
+    if (any(x(ixO^S,1) < disc_Rmax .and. abs(x(ixO^S,2)) < disc_zmax)) then
+      ! Block reaches into the disc box: climb to disc_level and stay there.
+      if (level < disc_level) then
+        refine = 1
+      else
+        refine = -1
+      end if
+      coarsen = -1
+    else
+      ! Outside the disc box: never go above outside_max_level.
+      if (level >= outside_max_level) refine = -1
+    end if
+  end subroutine disc_refine_grid
+
+  ! Pressure of the incoming wind: the wind density rho_w (from
+  ! number_density_w) times the sound speed squared of the lookup point at the
+  ! lower z boundary, where the gas is at T_ICM. This puts the wind in pressure
+  ! balance with the ICM around the galaxy.
   subroutine set_wind_state_from_lower_boundary()
     integer :: boundary_R_index
     integer :: boundary_Z_index
 
-    double precision :: rho_w_cgs
-    double precision :: p_w_cgs
+    double precision :: rho_w_lookup
+    double precision :: p_w_lookup
+    double precision :: cs2_lookup
 
     ! The lower vertical lookup boundary is the first Zgrid point.
     boundary_Z_index = 1
@@ -2485,22 +2677,23 @@ contains
     end if
 
     ! The lookup tables are stored in CGS.
-    rho_w_cgs = rho_tab(boundary_R_index, boundary_Z_index)
-    p_w_cgs   = P_tab(boundary_R_index, boundary_Z_index)
+    rho_w_lookup = rho_tab(boundary_R_index, boundary_Z_index)
+    p_w_lookup   = P_tab(boundary_R_index, boundary_Z_index)
+    cs2_lookup   = p_w_lookup / rho_w_lookup
 
-    if (rho_w_cgs <= 0.0d0) then
+    if (rho_w_lookup <= 0.0d0) then
       call mpistop( &
           'non-positive density at the lower lookup boundary')
     end if
 
-    if (p_w_cgs <= 0.0d0) then
+    if (p_w_lookup <= 0.0d0) then
       call mpistop( &
           'non-positive pressure at the lower lookup boundary')
     end if
 
     ! Convert the CGS boundary state to AMRVAC code units.
-    rho_w = rho_w_cgs
-    p_w   = p_w_cgs
+    ! rho_w = rho_w_lookup
+    p_w   = rho_w * cs2_lookup
 
     ! v_rel is assumed to already be expressed in AMRVAC code units here.
     v_w = v_rel
@@ -2518,13 +2711,10 @@ contains
           '  z [cm]: ', Zgrid(boundary_Z_index)
 
       write(*,'(a,es16.8)') &
-          '  rho_w [g cm^-3]: ', rho_w_cgs
-
-      write(*,'(a,es16.8)') &
-          '  p_w [dyn cm^-2]: ', p_w_cgs
-
-      write(*,'(a,es16.8)') &
           '  rho_w [code units]: ', rho_w
+
+      write(*,'(a,es16.8)') &
+          '  rho_w_lookup [code units]: ', rho_w_lookup
 
       write(*,'(a,es16.8)') &
           '  p_w [code units]: ', p_w

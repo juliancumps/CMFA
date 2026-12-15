@@ -1,127 +1,161 @@
 
-!Geometry: 3D cylindrical (cylindrical 3D, set in mod_usr.t) x1=R (cyldrical radius), x2=z (wind direction), x3=phi
-!Code units: lenth = 1 kpc, mass = 1 solar mass (m_sun), pressure = 1.0d-24 dyn cm^-2
-!This gives nit_velocity = 3.84d3 cm s^-1 and unit_time = 8.03d17 s (approx. 2.54d4 Myr).
+!Galaxy: ram pressure stripping of the ISM and CGM of a galaxy moving through a cluster (ICM)
+
+!Reproduces the fiducial run OG1e-3v800 of Ghosh, Dutta and Sharma (2024, MNRAS 531, 3445):
+!ICM wind with n = 1e-3 cm^-3, T = 1e7 K and v = 800 km/s, hitting the disc face-on.
+
+!Geometry: 3D cylindrical. x1 = R, x2 = z (wind direction), x3 = phi.
+!The galaxy sits at R = 0, z = 0 and stays fixed (we work in its rest frame). The wind enters at z = -240 kpc.
+
+!Units (set in usr_list): length = 1 kpc, mass = 1 solar mass, pressure = 1e-24 dyn cm^-2, temperature = 1 K.
+!This gives time unit = 25.4 Gyr and velocity unit = 38.4 km/s. So 0.01 time units = 254 Myr.
+
+!The initial galaxy (rotating ISM disc + hot CGM in equilibrium) is built from lookup tables, see mod_usr.t.
+!Tracers: trc1 = ISM, trc2 = CGM, trc3 = ICM.
+
+!Run command: mpirun -np <number of cores> ./amrvac -i amrvac.par
 
  &filelist
-   base_filename = 'output/test'              !prefix for all the output files (.dat, .vtu, .log)
-   autoconvert = .true.                       !write .vtu files for ParaView at each .dat output
+   base_filename = '/gpfs1/scratch/363/vsc36398/Galaxy_disc5/test'   !Output folder must exist before the run starts
+   autoconvert = .true.                       !write .vtu files for ParaView
    convert_type = 'vtuBCCmpi'                 !binary VTU, cell-centered values
-   saveprim = .true.                          !.vtu files contain primitive variables: rho, v1 (= v_R), v2 (= v_z), v3 (= v_phi), p, tracers.-- .dat files contain conserved variables.
-   nwauxio = 5                                !5 extra output variables: T, rhotr, logrho, v2_lab, z_lab
+   saveprim = .true.                          !Write rho, v1 (= v_r), v2 (= v_z), p (not momentum or energy)
+   nwauxio = 5                                !Extra variables: T, rhotr, logrho, v2_lab, z_lab
  /
 
 &savelist
-   itsave(1,1)   = 0               !write a log entry at step 0
-   itsave(1,2)   = 0               ! write a .dat file at step 0
-   dtsave_log    = 1.d-3           ! log every 1.0d-3 code time units (approx. 25 Myr)
-   dtsave_dat    = 1.d-1           ! snapshot every 0.1 code time units (approx. 2.5 Gyr)
+   itsave(1,1)   = 0               ! log file at step 0
+   itsave(1,2)   = 0               ! data file at step 0
+   dtsave_log    = 4.d-3           ! log every 4e-3 time units (~102 Myr)
+   dtsave_dat    = 2.d-3          ! snapshot every 2e-3 time units (~51 Myr)
  /
 
  &stoplist
-   time_max = 0.1d-2          !End time: 1.0d-3 code time units (approx. 25 Myr)
+   time_max = 8.d-2         ! ~2.0 Gyr (unit_time = 25.4 Gyr); covers Fig. 7 of Ghosh et al. 2024
+ /
 
  &methodlist
    time_stepper = 'threestep'            !3-stage time stepper...
-   time_integrator = 'ssprk3'          !...SSP Runge-Kutta 3 (RK2 is what the paper uses)
+   time_integrator = 'ssprk3'          !... SSP Runge-Kutta 3 (RK2 is what the paper uses)
    flux_scheme = 20*'hllc'             !HLLC approximate Riemann solver (same as the paper)
-   limiter = 20*'vanleer'              !slope limiter VanLeer (the paper does not state which limiter it uses)
+   limiter = 20*'vanleer'              !slope limiter (TVD) (the paper does not state which limiter it uses)
  /
 
 &boundlist
-! 5 values per face: rho, m1 (m_R), m2 (m_z), m3 (m_phi), e.
-! The 3 tracers are not in this list. AMRVAC gives them the boundary type of rho.
-   typeboundary_min1 = 5*'pole'         !R = 0 (axis): pole boundary 
-   typeboundary_max1 = 5*'cont'         !R = R_max: zero gradient (outflow)
-   typeboundary_min2 = 5*'special'      !z = z_min (upwind face)
-   typeboundary_max2 = 5*'cont'         ! z = z_max (downwind face) zero gradient
-   typeboundary_min3 = 5*'periodic'     !phi = 0: periodic
-   typeboundary_max3 = 5*'periodic'     !phi = 2pi: periodic
+   ! R = 0: pole (axis), R = 240 kpc: cont (outflow), z: special (wind inlet at the bottom,
+   ! outflow at the top, see specialbound_usr in mod_usr.t), phi: periodic
+   typeboundary_min1 = 5*'pole'
+   typeboundary_max1 = 5*'cont'
+   typeboundary_min2 = 5*'special'
+   typeboundary_max2 = 5*'special'
+   typeboundary_min3 = 5*'periodic'
+   typeboundary_max3 = 5*'periodic'   
  /
 
  &meshlist
    refine_criterion   = 3           ! Lohner error estimator
-   refine_max_level   = 3           ! 3AMR levels...Cell size: level 1=4kpc(R)x8kpc(z) level3=1kpc(R)x2kpc(z)
-   w_refine_weight(1) = 1.0d0       ! refine on density only... the weights must sum to 1
-   w_refine_weight(5) = 0.0d0       
-   block_nx1          = 30          !cells per block in R
-   block_nx2          = 30          !cells per block in z
-   block_nx3	        = 8           !cells per block in phi
-   domain_nx1         = 60          ! level 1 cells in R: 60x60x16 cells
-   domain_nx2         = 60          !level 1 cells in z
-   domain_nx3	        = 16          !level 1 cells in phi: 2pi/16 per cell 
-   xprobmin1          = 0.0d0       !R_min = 0 kpc (axis)
-   xprobmax1          = 2.4d2       !R_max = 240 kpc
-   xprobmin2          = -2.4d2      !z_min = -240 kpc (wind enters here and flows in +z)
-   xprobmax2          = 2.4d2       !z_max = +240 kpc
-   xprobmin3          = 0d0         !phi_min = 0
-   xprobmax3          = 1d0         !phi_max = 1 x 2 pi (AMRVAC gives phi in units of 2 pi)
+   refine_max_level   = 5           ! level 5 only in the disc box, max 4 elsewhere (see disc_refine in &usr_list)
+   w_refine_weight(1) = 0.5d0       ! refine on density ...
+   w_refine_weight(6) = 0.5d0       ! ... and on the ISM tracer (variable 6 = trc1)
+   ! Box: R from 0.1 to 240 kpc, z from -240 to 240 kpc (as in the paper), full circle in phi
+   xprobmin1 = 0.1d0
+   xprobmax1 = 240.0d0
+
+   xprobmin2 = -240.0d0
+   xprobmax2 =  240.0d0
+
+   xprobmin3 = 0.0d0
+   xprobmax3 = 1.0d0                ! phi range in units of 2*pi, so 1.0 = full circle
+
+   ! Base grid (level 1): cells of 4 kpc in R and z. Each level halves the cell size:
+   ! level 4 = 0.5 kpc, level 5 = 0.25 kpc (the paper uses 50 pc cells in the disc region)
+   domain_nx1 = 60
+   domain_nx2 = 120
+   domain_nx3 = 8
+
+   ! Cells per AMR block in R, z and phi
+   block_nx1 = 10
+   block_nx2 = 10
+   block_nx3 = 4
+
+   refine_max_level = 5             ! same value as above
  /
+
  &paramlist
    courantpar = 0.3d0     !CFL number 0.3 (same as the paper)
    slowsteps = 10       !smaller time steps in the first 10 steps
  /
 
  &hd_list
-   hd_n_tracer = 3  !3 passive tracers: 1 = ISM, 2 = CGM, 3 = ICM (wind)
-                    ! initonegrid_usr sets them from the initial temperature
-   hd_gravity = .true. !add gravity source term (usr_gravity subroutine in mod_usr.t)
+   hd_n_tracer = 3  !Three passive tracers: ISM, CGM, ICM
+   hd_gravity = .true.  !External gravity of the stellar disc and dark matter halo (gravity in mod_usr.t)
  /
 
  &eos_list
-   gamma = 1.666666667d0 !Ratio of specific heats 5/3 (ideal monatomic gas)
+   gamma = 1.666666667d0 !Adiabatic, monatomic gas
  /
 
  &usr_list
-   v_rel = 4.0d2                           !Wind speed of the ICM relative to the galaxy, in km/s. 
-   wind_everywhere = .true.                !UNUSED by mod_usr.t. initonegrid_usr puts the wind in the ICM (r > r0_CGM), like in the paper
-   track_frame = .true.                    !toggle for frame tracking... after each step, set the mass-weighted average v_z of the CGM gas (tracer2) to 0 on the grid
+   v_rel = 8.0d2                           !Velocity in km/s (paper fiducial OG1e-3v800)
+   number_density_w = 1.0d-3               !ICM wind number density in cm^-3 (paper fiducial OG1e-3v800)
+   wind_everywhere = .true.                !Wind fills the box at t = 0 (Same as the paper)
+   track_frame = .false.                   !frame tracking off: galaxy stays fixed in its own potential (as in the paper)
 
-   thermo_table_file = 'thermo_table.bin'     !Table of T, cs2, d(1/T)/dR, d(1/T)/dz, dPhi/dR, dPhi/dz
-   J_table_file      = 'J_table.bin'          !Table of v_phi^2/R (paper Eq. 6)
-   hydro_table_file  = 'hydro_table.bin'      !Table of rho, v_phi, p, phase tag. initonegrid_usr reads only this table
+   ! Disc-only refinement: level 5 (250 pc) for R < 26 kpc, |z| < 2 kpc; at most level 4 elsewhere
+   disc_refine       = .true.
+   disc_level        = 5
+   outside_max_level = 4
+   disc_Rmax         = 26.0d0            !kpc (paper's ISM region)
+   disc_zmax         = 2.0d0             !kpc (paper's ISM region)
 
+   ! Lookup tables for the initial galaxy. They are made at the first start and reused
+   ! afterwards, as long as the table grid below does not change
+   thermo_table_file = 'thermo_table.bin'
+   J_table_file      = 'J_table.bin'
+   hydro_table_file  = 'hydro_table.bin'
+
+   ! Table grid: the paper's grid (820 x 640 cells) with 3 points per cell, so 3*820+1 and 3*640+1
    table_nR = 2461
    table_nZ = 1921
 
-   R_table_spacing = 'paper'              !R axis: uniform 0.1-30 kpc, geometric stretch 30-240 kpc
-   Z_table_spacing = 'paper'              !z axis: uniform -4 to +4 kpc, geometric stretch to +/-240 kpc
+   R_table_spacing = 'paper'
+   Z_table_spacing = 'paper'
    R_table_stretch = 3.0d0
    Z_table_stretch = 3.0d0
 
-   hydro_reference_R_index = 1
+   hydro_reference_R_index = 1      !rho = rho00 at this R index (1 = innermost R) in the midplane
 
    ! AMRVAC normalization units in CGS
-   usr_unit_length        = 3.0856775814913673d21     !kpc
-   usr_unit_mass = 1.988416d33                        !solar mass
-   usr_unit_temperature   = 1.0d0                     !1.0 = not set. hd_activate then calculates unit_temperature from unit_pressure and unit_density.
-   usr_unit_pressure = 1.0d-24                        !in dyn cm^-2
+   usr_unit_length        = 3.0856775814913673d21 !kpc
+   usr_unit_mass = 1.988416d33 !solar mass
+   usr_unit_temperature   = 1.0d0 !K
+   usr_unit_pressure = 1.0d-24 !dyn cm^-2
 
-   ! Gravity parameters, in the kpc and solar masses
-   r_s    = 1.7666666666666667d1
-   M_vir  = 1.0d12
-   m_star = 3.98d10
-   fc     = 1.6418724343846136d0
-   d_halo = 6.0d0
-   a_star = 4.0d0
-   b_star = 0.2d0
-   G      = 6.67430d-8 !in cgs
+   ! Gravity parameters, in kpc and solar masses: NFW dark matter halo + Miyamoto-Nagai stellar disc
+   r_s    = 1.7666666666666667d1   !NFW scale radius = r200 / c, with r200 = 212 kpc and c = 12
+   M_vir  = 1.0d12                  !halo (virial) mass
+   m_star = 3.98d10                 !stellar disc mass
+   fc     = 1.6418724343846136d0   !NFW factor ln(1+c) - c/(1+c) for c = 12
+   d_halo = 6.0d0                   !softening radius of the halo potential
+   a_star = 4.0d0                   !disc scale length
+   b_star = 0.2d0                   !disc scale height
+   G      = 6.67430d-8 !in cgs (converted to code units in mod_usr.t)
  
-   ! Temperature parameters
+   ! Temperature parameters, in K
    T_CGM = 2.0d6
    T_ICM = 1.0d7
    T_ISM = 1.0d4
  
-   ! Scale parameters, in kpc
-   r0_CGM      = 1.908d2 !CGM-ICM transition radius
-   R0_ISM      = 2.5d1   !ISM-CGM transition in R (disc edge)
-   sigma_R_ISM = 1.0d0   !Width of the ISM-CGM transition in R
-   sigma_r_CGM = 1.0d1   !Width of the CGM-ICM transition in r
-   z0_ISM      = 0.2d0   !ISM-CGM transition in |z| (disk half thickness)
-   sigma_z_ISM = 5.0d-2  !Width of the ISM-CGM transition in |z|
+   ! Scale parameters, in kpc: where the temperature changes from ISM to CGM and from CGM to ICM
+   r0_CGM      = 1.908d2   !CGM edge (0.9 r200); the wind starts outside it
+   R0_ISM      = 2.5d1     !disc radius
+   sigma_R_ISM = 1.0d0     !width of the disc edge in R
+   sigma_r_CGM = 1.0d1     !width of the CGM edge
+   z0_ISM      = 0.2d0     !disc half-thickness
+   sigma_z_ISM = 5.0d-2    !width of the disc edge in z
  
-   mu    = 0.6d0
-   rho00 = 1.18623740641d9
+   mu    = 0.6d0            !mean molecular weight
+   rho00 = 1.18623740641d9  !central disc density in Msun/kpc^3 (= 80 cm^-3, as in the paper)
    ! Physical constants in CGS
    k_B = 1.380649d-16
    mp  = 1.67262192369d-24
